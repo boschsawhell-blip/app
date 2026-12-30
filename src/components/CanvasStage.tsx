@@ -67,6 +67,9 @@ interface CanvasStageProps {
   onPatchTransform: (patch: Partial<OverlayTransform>, forceNewStep?: boolean) => void;
   onAddManualStroke: (points: Point[]) => void;
   onDropImage: (url: string, name: string) => void;
+  onDropMedia?: (url: string, name: string, kind: 'gif' | 'video') => void;
+  hasAnimatedMedia?: boolean;
+  onUpdateLiveMedia?: (layer: ComputedSnipLayer, nowMs: number) => void;
 }
 
 const STATIC_BACKDROP_OPTIONS: Array<{ id: BackdropMode; label: string; swatchClass: string }> = [
@@ -103,6 +106,9 @@ export function CanvasStage({
   onPatchTransform,
   onAddManualStroke,
   onDropImage,
+  onDropMedia,
+  hasAnimatedMedia = false,
+  onUpdateLiveMedia,
 }: CanvasStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragModeRef = useRef<DragMode>('none');
@@ -145,16 +151,34 @@ export function CanvasStage({
     }
   }, [commentMode]);
 
-  // Standard static rendering for Studio, Word Snip, and Manual Draw
+  // Standard static rendering + live animated GIF/MP4 playback loop for Studio, Word, and Manual
   useEffect(() => {
     if (view === 'animate') return;
     const canvas = canvasRef.current;
     if (!canvas || !layer) return;
+
     renderStageCanvas(canvas, layer, view, settings, {
       activeStrokePoints: activePointsRef.current,
       manualStrokes,
     });
-  }, [layer, view, settings, manualStrokes]);
+
+    if (!hasAnimatedMedia || !onUpdateLiveMedia) return;
+    let rafId = 0;
+    let lastFrame = 0;
+    const tick = (now: number) => {
+      if (now - lastFrame >= 33) {
+        lastFrame = now;
+        onUpdateLiveMedia(layer, now);
+        renderStageCanvas(canvas, layer, view, settings, {
+          activeStrokePoints: activePointsRef.current,
+          manualStrokes,
+        });
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [layer, view, settings, manualStrokes, hasAnimatedMedia, onUpdateLiveMedia]);
 
   // Smooth 60fps real-time rendering loop for Animate view
   useEffect(() => {
@@ -162,7 +186,7 @@ export function CanvasStage({
     const canvas = canvasRef.current;
     if (!canvas || !layer) return;
 
-    if (!animation.playing) {
+    if (!animation.playing && !hasAnimatedMedia) {
       const frame = evaluateMotionFrame(animation, playheadRef.current);
       renderAnimatedStageCanvas(canvas, layer, settings, frame, {
         motionTrail: animation.fxMotionTrail,
@@ -176,31 +200,38 @@ export function CanvasStage({
     animStartRef.current = performance.now() - initialOffsetSec * 1000;
 
     const tick = (now: number) => {
-      const elapsedSec = (now - animStartRef.current) / 1000;
-      const t = resolveLoopTime(elapsedSec, animation.duration, animation.loopMode);
-      playheadRef.current = t;
+      if (hasAnimatedMedia && onUpdateLiveMedia) {
+        onUpdateLiveMedia(layer, now);
+      }
+
+      let t = playheadRef.current;
+      if (animation.playing) {
+        const elapsedSec = (now - animStartRef.current) / 1000;
+        t = resolveLoopTime(elapsedSec, animation.duration, animation.loopMode);
+        playheadRef.current = t;
+      }
 
       const frame = evaluateMotionFrame(animation, t);
       renderAnimatedStageCanvas(canvas, layer, settings, frame, {
         motionTrail: animation.fxMotionTrail,
       });
 
-      if (now - lastUiSync > 70) {
+      if (animation.playing && now - lastUiSync > 70) {
         onScrubTime(t);
         lastUiSync = now;
       }
 
-      if (animation.loopMode === 'once' && t >= 0.999) {
+      if (animation.playing && animation.loopMode === 'once' && t >= 0.999) {
         onScrubTime(1);
         onTogglePlay();
-        return;
+        if (!hasAnimatedMedia) return;
       }
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [view, layer, settings, animation, onScrubTime, onTogglePlay]);
+  }, [view, layer, settings, animation, onScrubTime, onTogglePlay, hasAnimatedMedia, onUpdateLiveMedia]);
 
   const toCanvasPoint = (e: ReactPointerEvent<HTMLCanvasElement>): Point | null => {
     const canvas = canvasRef.current;
@@ -409,11 +440,24 @@ export function CanvasStage({
     e.preventDefault();
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0];
-    if (!file || !file.type.startsWith('image/')) return;
+    if (!file) return;
+    const cleanName = file.name.replace(/\.[^/.]+$/, '');
+    if (file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|ogv)$/i.test(file.name)) {
+      if (onDropMedia) {
+        onDropMedia(URL.createObjectURL(file), cleanName, 'video');
+      }
+      return;
+    }
+    if (!file.type.startsWith('image/')) return;
+    const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        onDropImage(reader.result, file.name.replace(/\.[^/.]+$/, ''));
+        if (isGif && onDropMedia) {
+          onDropMedia(reader.result, cleanName, 'gif');
+        } else {
+          onDropImage(reader.result, cleanName);
+        }
       }
     };
     reader.readAsDataURL(file);

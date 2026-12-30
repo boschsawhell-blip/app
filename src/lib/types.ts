@@ -1,3 +1,5 @@
+import type { MediaKind, StackLayer } from './layerEngine';
+
 export type WorkspaceView = 'studio' | 'word' | 'manual' | 'animate';
 
 export type SnipAlgorithm = 'ribbon' | 'stencil' | 'contour' | 'stipple';
@@ -104,6 +106,7 @@ export interface ImageSourceMeta {
   width: number;
   height: number;
   isCustom?: boolean;
+  mediaKind?: MediaKind;
 }
 
 export interface ImageHistoryItem {
@@ -111,6 +114,7 @@ export interface ImageHistoryItem {
   name: string;
   url: string;
   usedAt: number;
+  mediaKind?: MediaKind;
 }
 
 export interface SnipSettings {
@@ -187,6 +191,11 @@ export interface SnipSettings {
   manualBackdrop: ManualBackdropMode;
   manualOp: ManualToolOp;
 
+  // Canvas Dimensions (locked so presets never shrink/square the original canvas)
+  canvasWidth: number;
+  canvasHeight: number;
+  canvasAspectLocked: boolean;
+
   // Frame, Layers & Transform
   animateSource: 'word' | 'studio';
   angle: number;
@@ -200,13 +209,14 @@ export interface SnipSettings {
 
 /**
  * Unified editor snapshot stored inside HistoryState so Undo/Redo reverts
- * text, sliders, colors, fonts, presets, uploaded images, Layer 3, AND strokes.
+ * text, sliders, colors, fonts, presets, uploaded images, Layer 3, stacked layers, AND strokes.
  */
 export interface EditorSnapshot {
   settings: SnipSettings;
   designMeta: ImageSourceMeta;
   bgMeta: ImageSourceMeta;
   layer3Meta: ImageSourceMeta;
+  stackLayers: StackLayer[];
   manualStrokes: ManualStroke[];
 }
 
@@ -350,6 +360,10 @@ export const DEFAULT_SETTINGS: SnipSettings = {
   manualBrushOpacity: 1,
   manualBackdrop: 'white',
   manualOp: 'add',
+
+  canvasWidth: 738,
+  canvasHeight: 414,
+  canvasAspectLocked: true,
 
   animateSource: 'word',
   angle: 0,

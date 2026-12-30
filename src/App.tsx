@@ -4,7 +4,15 @@ import { CanvasStage } from './components/CanvasStage';
 import { ControlsPanel } from './components/ControlsPanel';
 import { ExportDialog } from './components/ExportDialog';
 import { TopBar } from './components/TopBar';
-import { computeSnipLayer, getFontSpec, loadHtmlImage, triggerDownload } from './lib/canvasRenderer';
+import {
+  computeSnipLayer,
+  getFontSpec,
+  loadHtmlImage,
+  triggerDownload,
+  updateLiveMediaFrames,
+  type ComputedSnipLayer,
+  type ResolvedLayerSource,
+} from './lib/canvasRenderer';
 import {
   DEFAULT_ANIMATION,
   type AnimationConfig,
@@ -21,6 +29,18 @@ import {
   type HistoryState,
 } from './lib/history';
 import {
+  detectMediaKind,
+  getVisibleLayersForSlot,
+  moveStackLayerToSlot,
+  reorderStackLayers,
+  stepStackLayer,
+  type LayerSlot,
+  type MediaKind,
+  type StackLayer,
+} from './lib/layerEngine';
+import { loadMediaSource, type MediaFrameSource } from './lib/mediaManager';
+import type { CustomPresetRecord } from './lib/presetBuilder';
+import {
   INITIAL_BG_HISTORY,
   INITIAL_LAYER3_HISTORY,
   INITIAL_OVERLAY_HISTORY,
@@ -32,8 +52,11 @@ import {
   DEFAULT_LAYER3_URL,
   DEFAULT_SETTINGS,
   DEFAULT_TRANSFORM,
+  FIREWATCH_BG_URL,
+  FROGMAN_BG_URL,
   GRASS_BG_URL,
   PEAK_BG_URL,
+  WATER_BG_URL,
   type CanvasComment,
   type EditorSnapshot,
   type ImageHistoryItem,
@@ -46,6 +69,15 @@ import {
 } from './lib/types';
 
 const COMMENTS_STORAGE_KEY = 'forme_canvas_comments_v1';
+const CUSTOM_PRESETS_STORAGE_KEY = 'forme_custom_presets_v1';
+
+const NEW_LAYER_MEDIA_CYCLE: Array<{ name: string; url: string; width: number; height: number }> = [
+  { name: 'Water Caustics', url: WATER_BG_URL, width: 1024, height: 1024 },
+  { name: 'Mountain Peak', url: PEAK_BG_URL, width: 800, height: 600 },
+  { name: 'Grass Field', url: GRASS_BG_URL, width: 800, height: 600 },
+  { name: 'Frogman Texture', url: FROGMAN_BG_URL, width: 800, height: 600 },
+  { name: 'Firewatch Tower', url: FIREWATCH_BG_URL, width: 738, height: 414 },
+];
 
 function loadSavedComments(): CanvasComment[] {
   try {
@@ -58,6 +90,50 @@ function loadSavedComments(): CanvasComment[] {
   }
 }
 
+function loadSavedCustomPresets(): CustomPresetRecord[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+const INITIAL_STACK_LAYERS: StackLayer[] = [
+  {
+    id: 'layer-bg-1',
+    name: 'Firewatch Tower',
+    url: DEFAULT_BG_URL,
+    mediaKind: 'image',
+    slot: 'background',
+    visible: true,
+    fit: 'cover',
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+    opacity: 1,
+    width: 738,
+    height: 414,
+  },
+  {
+    id: 'layer-l3-1',
+    name: 'Water Caustics',
+    url: DEFAULT_LAYER3_URL,
+    mediaKind: 'image',
+    slot: 'layer3',
+    visible: true,
+    fit: 'cover',
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+    opacity: 1,
+    width: 1024,
+    height: 1024,
+  },
+];
+
 const INITIAL_SNAPSHOT: EditorSnapshot = {
   settings: DEFAULT_SETTINGS,
   designMeta: {
@@ -66,6 +142,7 @@ const INITIAL_SNAPSHOT: EditorSnapshot = {
     url: DEFAULT_DESIGN_URL,
     width: 480,
     height: 640,
+    mediaKind: 'image',
   },
   bgMeta: {
     id: 'firewatch tower',
@@ -73,6 +150,7 @@ const INITIAL_SNAPSHOT: EditorSnapshot = {
     url: DEFAULT_BG_URL,
     width: 738,
     height: 414,
+    mediaKind: 'image',
   },
   layer3Meta: {
     id: 'water caustics',
@@ -80,7 +158,9 @@ const INITIAL_SNAPSHOT: EditorSnapshot = {
     url: DEFAULT_LAYER3_URL,
     width: 1024,
     height: 1024,
+    mediaKind: 'image',
   },
+  stackLayers: INITIAL_STACK_LAYERS,
   manualStrokes: [],
 };
 
@@ -89,7 +169,13 @@ export default function App() {
   const [history, setHistory] = useState<HistoryState<EditorSnapshot>>(() =>
     createHistory(INITIAL_SNAPSHOT)
   );
-  const { settings, designMeta, bgMeta, layer3Meta, manualStrokes } = history.present;
+  const { settings, designMeta, bgMeta, layer3Meta, stackLayers, manualStrokes } = history.present;
+
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>('layer-bg-1');
+  const [customPresets, setCustomPresets] = useState<CustomPresetRecord[]>(() =>
+    loadSavedCustomPresets()
+  );
+  const [originalCanvasDims, setOriginalCanvasDims] = useState({ width: 738, height: 414 });
 
   // Separate Image History lists (kept strictly separate from Presets!)
   const [bgHistory, setBgHistory] = useState<ImageHistoryItem[]>(INITIAL_BG_HISTORY);
@@ -100,6 +186,7 @@ export default function App() {
   const [fontTick, setFontTick] = useState(0);
   const loadedFontsRef = useRef<Set<string>>(new Set());
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const layerCycleRef = useRef(0);
 
   // Uploaded custom fonts
   const [customFonts, setCustomFonts] = useState<FontDefinition[]>([]);
@@ -121,9 +208,29 @@ export default function App() {
     }
   }, [comments]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(customPresets));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customPresets]);
+
   const [designImage, setDesignImage] = useState<HTMLImageElement | null>(null);
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
   const [layer3Image, setLayer3Image] = useState<HTMLImageElement | null>(null);
+  const [mediaSources, setMediaSources] = useState<Record<string, MediaFrameSource>>({});
+  const mediaSourcesRef = useRef<Record<string, MediaFrameSource>>({});
+  const loadingMediaKeysRef = useRef<Set<string>>(new Set());
+  const stackLayersRef = useRef<StackLayer[]>(stackLayers);
+  const settingsRef = useRef<SnipSettings>(settings);
+  const viewRef = useRef<WorkspaceView>(view);
+
+  mediaSourcesRef.current = mediaSources;
+  stackLayersRef.current = stackLayers;
+  settingsRef.current = settings;
+  viewRef.current = view;
+
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -150,7 +257,41 @@ export default function App() {
     };
   }, [settings.wordFont, settings.wordItalic]);
 
-  // Cached image loaders
+  // Load media sources (image / animated GIF / looping MP4 video) for every layer in the stack
+  useEffect(() => {
+    let active = true;
+    const needed = new Map<string, { url: string; kind: MediaKind }>();
+    for (const l of stackLayers) {
+      const key = `${l.mediaKind}:${l.url}`;
+      if (!mediaSourcesRef.current[key] && !loadingMediaKeysRef.current.has(key)) {
+        needed.set(key, { url: l.url, kind: l.mediaKind });
+      }
+    }
+    if (needed.size === 0) return;
+
+    needed.forEach(({ url, kind }, key) => {
+      loadingMediaKeysRef.current.add(key);
+      loadMediaSource(url, kind)
+        .then((src) => {
+          if (!active) return;
+          setMediaSources((prev) => ({ ...prev, [key]: src }));
+          setErrorMessage(null);
+          setIsLoading(false);
+        })
+        .catch(() => {
+          if (!active) return;
+          loadingMediaKeysRef.current.delete(key);
+          setErrorMessage('One of the layer media files could not be loaded.');
+          setIsLoading(false);
+        });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [stackLayers]);
+
+  // Cached overlay image loader
   useEffect(() => {
     let active = true;
     loadHtmlImage(designMeta.url)
@@ -165,13 +306,23 @@ export default function App() {
     };
   }, [designMeta.url]);
 
+  // Keep primary background & layer3 fallback drawables synced for static images
   useEffect(() => {
+    const kind = bgMeta.mediaKind ?? detectMediaKind(bgMeta.name, bgMeta.url);
+    if (kind === 'video') {
+      setIsLoading(false);
+      return;
+    }
     let active = true;
     setIsLoading((prev) => (!bgImage ? true : prev));
     setErrorMessage(null);
     loadHtmlImage(bgMeta.url)
       .then((img) => {
-        if (active) setBgImage(img);
+        if (!active) return;
+        setBgImage(img);
+        if (bgMeta.isCustom && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setOriginalCanvasDims({ width: img.naturalWidth, height: img.naturalHeight });
+        }
       })
       .catch(() => {
         if (active) setErrorMessage('The selected background image could not be loaded.');
@@ -182,9 +333,11 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [bgMeta.url]);
+  }, [bgMeta.url, bgMeta.name, bgMeta.mediaKind, bgMeta.isCustom]);
 
   useEffect(() => {
+    const kind = layer3Meta.mediaKind ?? detectMediaKind(layer3Meta.name, layer3Meta.url);
+    if (kind === 'video') return;
     let active = true;
     loadHtmlImage(layer3Meta.url)
       .then((img) => {
@@ -196,7 +349,65 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [layer3Meta.url]);
+  }, [layer3Meta.url, layer3Meta.name, layer3Meta.mediaKind]);
+
+  // Build resolved source arrays for Background and Layer 3 slots (top-to-bottom → left-to-right slices)
+  const bgSources = useMemo<ResolvedLayerSource[]>(() => {
+    const list: ResolvedLayerSource[] = [];
+    for (const layer of getVisibleLayersForSlot(stackLayers, 'background')) {
+      const src = mediaSources[`${layer.mediaKind}:${layer.url}`];
+      const drawable = src?.getDrawable(performance.now()) ?? null;
+      if (drawable) {
+        list.push({ layer, drawable, isAnimated: src?.isAnimated ?? false });
+      }
+    }
+    return list;
+  }, [stackLayers, mediaSources]);
+
+  const layer3Sources = useMemo<ResolvedLayerSource[]>(() => {
+    const list: ResolvedLayerSource[] = [];
+    for (const layer of getVisibleLayersForSlot(stackLayers, 'layer3')) {
+      const src = mediaSources[`${layer.mediaKind}:${layer.url}`];
+      const drawable = src?.getDrawable(performance.now()) ?? null;
+      if (drawable) {
+        list.push({ layer, drawable, isAnimated: src?.isAnimated ?? false });
+      }
+    }
+    return list;
+  }, [stackLayers, mediaSources]);
+
+  const hasAnimatedMedia = useMemo(
+    () =>
+      (settings.backgroundVisible && bgSources.some((s) => s.isAnimated)) ||
+      (settings.layer3Visible && layer3Sources.some((s) => s.isAnimated)),
+    [settings.backgroundVisible, settings.layer3Visible, bgSources, layer3Sources]
+  );
+
+  // Fast RAF updater for live GIF & MP4 frames without recomputing CPU masks
+  const handleUpdateLiveMedia = useCallback((layer: ComputedSnipLayer, nowMs: number) => {
+    const sourcesMap = mediaSourcesRef.current;
+    const layers = stackLayersRef.current;
+    const curSettings = settingsRef.current;
+    const curView = viewRef.current;
+
+    const liveBg: ResolvedLayerSource[] = [];
+    for (const l of getVisibleLayersForSlot(layers, 'background')) {
+      const src = sourcesMap[`${l.mediaKind}:${l.url}`];
+      const drawable = src?.getDrawable(nowMs) ?? null;
+      if (drawable) liveBg.push({ layer: l, drawable, isAnimated: src?.isAnimated ?? false });
+    }
+
+    const liveL3: ResolvedLayerSource[] = [];
+    if (curSettings.layer3Visible) {
+      for (const l of getVisibleLayersForSlot(layers, 'layer3')) {
+        const src = sourcesMap[`${l.mediaKind}:${l.url}`];
+        const drawable = src?.getDrawable(nowMs) ?? null;
+        if (drawable) liveL3.push({ layer: l, drawable, isAnimated: src?.isAnimated ?? false });
+      }
+    }
+
+    updateLiveMediaFrames(layer, curView, curSettings, liveBg, liveL3);
+  }, []);
 
   const handlePatchSettings = useCallback(
     (patch: Partial<SnipSettings>, forceNewStep = false) => {
@@ -390,53 +601,236 @@ export default function App() {
     setComments((prev) => prev.filter((c) => c.id !== id));
   }, []);
 
-  const handleSelectDesign = useCallback((url: string, name: string, isCustom = false) => {
-    setOverlayHistory((prev) =>
-      addToImageHistory(prev, { id: `ov-${Date.now()}`, name, url, usedAt: Date.now() })
-    );
-    setView((v) => (v === 'word' ? 'studio' : v));
-    setHistory((prev) =>
-      pushHistory(
-        prev,
-        {
-          ...prev.present,
-          designMeta: { id: name.toLowerCase(), name, url, width: 500, height: 500, isCustom },
-          settings: {
-            ...prev.present.settings,
-            overlayVisible: true,
-            transform: {
-              ...DEFAULT_TRANSFORM,
-              rotation: 0,
-              x: 0.5,
-              y: 0.5,
-              feather: prev.present.settings.transform.feather,
+  const handleSelectDesign = useCallback(
+    (url: string, name: string, isCustom = false, mediaKind?: MediaKind) => {
+      const kind = mediaKind ?? detectMediaKind(name, url);
+      setOverlayHistory((prev) =>
+        addToImageHistory(prev, { id: `ov-${Date.now()}`, name, url, usedAt: Date.now(), mediaKind: kind })
+      );
+      setView((v) => (v === 'word' ? 'studio' : v));
+      setHistory((prev) =>
+        pushHistory(
+          prev,
+          {
+            ...prev.present,
+            designMeta: {
+              id: name.toLowerCase(),
+              name,
+              url,
+              width: prev.present.settings.canvasWidth,
+              height: prev.present.settings.canvasHeight,
+              isCustom,
+              mediaKind: kind,
+            },
+            settings: {
+              ...prev.present.settings,
+              overlayVisible: true,
+              transform: {
+                ...DEFAULT_TRANSFORM,
+                rotation: 0,
+                x: 0.5,
+                y: 0.5,
+                feather: prev.present.settings.transform.feather,
+              },
             },
           },
-        },
-        Date.now(),
-        { forceNewStep: true }
-      )
-    );
-  }, []);
+          Date.now(),
+          { forceNewStep: true }
+        )
+      );
+    },
+    []
+  );
 
-  const handleSelectBg = useCallback((url: string, name: string, isCustom = false) => {
-    setBgHistory((prev) =>
-      addToImageHistory(prev, { id: `bg-${Date.now()}`, name, url, usedAt: Date.now() })
-    );
+  const handleSelectBg = useCallback(
+    (url: string, name: string, isCustom = false, mediaKind?: MediaKind) => {
+      const kind = mediaKind ?? detectMediaKind(name, url);
+      setBgHistory((prev) =>
+        addToImageHistory(prev, { id: `bg-${Date.now()}`, name, url, usedAt: Date.now(), mediaKind: kind })
+      );
+      setHistory((prev) => {
+        const s = prev.present.settings;
+        const fitPatch =
+          url === GRASS_BG_URL
+            ? { fillFit: 'tile' as const, fillScale: 0.85, fillOffsetX: 0, fillOffsetY: 0 }
+            : url === PEAK_BG_URL
+              ? { fillFit: 'cover' as const, fillScale: 1.15, fillOffsetX: 0, fillOffsetY: -0.06 }
+              : { fillFit: 'cover' as const, fillScale: 1, fillOffsetX: 0, fillOffsetY: 0 };
+
+        // Preserve existing canvas dimensions whenever swapping to a preset, gradient, pattern, or fractal!
+        const nextSettings: SnipSettings = {
+          ...s,
+          backgroundVisible: true,
+          ...fitPatch,
+        };
+
+        const existingBgIdx = prev.present.stackLayers.findIndex((l) => l.slot === 'background');
+        let nextLayers: StackLayer[];
+        if (existingBgIdx !== -1) {
+          nextLayers = prev.present.stackLayers.map((l, idx) =>
+            idx === existingBgIdx
+              ? {
+                  ...l,
+                  name,
+                  url,
+                  mediaKind: kind,
+                  isCustom,
+                  visible: true,
+                  fit: fitPatch.fillFit,
+                  scale: fitPatch.fillScale,
+                  offsetX: fitPatch.fillOffsetX,
+                  offsetY: fitPatch.fillOffsetY,
+                }
+              : l
+          );
+        } else {
+          nextLayers = [
+            {
+              id: `layer-bg-${Date.now()}`,
+              name,
+              url,
+              mediaKind: kind,
+              slot: 'background',
+              visible: true,
+              fit: fitPatch.fillFit,
+              scale: fitPatch.fillScale,
+              offsetX: fitPatch.fillOffsetX,
+              offsetY: fitPatch.fillOffsetY,
+              opacity: 1,
+              width: s.canvasWidth,
+              height: s.canvasHeight,
+              isCustom,
+            },
+            ...prev.present.stackLayers,
+          ];
+        }
+
+        return pushHistory(
+          prev,
+          {
+            ...prev.present,
+            bgMeta: {
+              id: name.toLowerCase(),
+              name,
+              url,
+              width: s.canvasWidth,
+              height: s.canvasHeight,
+              isCustom,
+              mediaKind: kind,
+            },
+            stackLayers: nextLayers,
+            settings: nextSettings,
+          },
+          Date.now(),
+          { forceNewStep: true }
+        );
+      });
+    },
+    []
+  );
+
+  const handleSelectLayer3 = useCallback(
+    (url: string, name: string, isCustom = false, mediaKind?: MediaKind) => {
+      const kind = mediaKind ?? detectMediaKind(name, url);
+      setLayer3History((prev) =>
+        addToImageHistory(prev, { id: `l3-${Date.now()}`, name, url, usedAt: Date.now(), mediaKind: kind })
+      );
+      setHistory((prev) => {
+        const s = prev.present.settings;
+        const existingL3Idx = prev.present.stackLayers.findIndex((l) => l.slot === 'layer3');
+        let nextLayers: StackLayer[];
+        if (existingL3Idx !== -1) {
+          nextLayers = prev.present.stackLayers.map((l, idx) =>
+            idx === existingL3Idx
+              ? { ...l, name, url, mediaKind: kind, isCustom, visible: true }
+              : l
+          );
+        } else {
+          nextLayers = [
+            ...prev.present.stackLayers,
+            {
+              id: `layer-l3-${Date.now()}`,
+              name,
+              url,
+              mediaKind: kind,
+              slot: 'layer3',
+              visible: true,
+              fit: s.layer3Fit,
+              scale: s.layer3Scale,
+              offsetX: 0,
+              offsetY: 0,
+              opacity: s.layer3Opacity,
+              width: s.canvasWidth,
+              height: s.canvasHeight,
+              isCustom,
+            },
+          ];
+        }
+
+        return pushHistory(
+          prev,
+          {
+            ...prev.present,
+            layer3Meta: {
+              id: name.toLowerCase(),
+              name,
+              url,
+              width: s.canvasWidth,
+              height: s.canvasHeight,
+              isCustom,
+              mediaKind: kind,
+            },
+            stackLayers: nextLayers,
+            settings: { ...s, layer3Visible: true },
+          },
+          Date.now(),
+          { forceNewStep: true }
+        );
+      });
+    },
+    []
+  );
+
+  const handleAddStackLayer = useCallback((slot: LayerSlot) => {
+    const sample = NEW_LAYER_MEDIA_CYCLE[layerCycleRef.current % NEW_LAYER_MEDIA_CYCLE.length];
+    layerCycleRef.current += 1;
+    const newId = `layer-${slot === 'layer3' ? 'l3' : 'bg'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newLayer: StackLayer = {
+      id: newId,
+      name: sample.name,
+      url: sample.url,
+      mediaKind: 'image',
+      slot,
+      visible: true,
+      fit: 'cover',
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+      opacity: 1,
+      width: sample.width,
+      height: sample.height,
+    };
+
+    setSelectedLayerId(newId);
     setHistory((prev) => {
-      const s = prev.present.settings;
-      const nextSettings: SnipSettings =
-        url === GRASS_BG_URL
-          ? { ...s, backgroundVisible: true, fillFit: 'tile', fillScale: 0.85, fillOffsetX: 0, fillOffsetY: 0 }
-          : url === PEAK_BG_URL
-            ? { ...s, backgroundVisible: true, fillFit: 'cover', fillScale: 1.15, fillOffsetX: 0, fillOffsetY: -0.06 }
-            : { ...s, backgroundVisible: true, fillFit: 'cover', fillScale: 1, fillOffsetX: 0, fillOffsetY: 0 };
+      const nextLayers = [...prev.present.stackLayers];
+      let insertIdx = nextLayers.length;
+      if (slot === 'background') {
+        const lastBg = nextLayers.reduce((acc, l, idx) => (l.slot === 'background' ? idx : acc), -1);
+        insertIdx = lastBg === -1 ? 0 : lastBg + 1;
+      }
+      nextLayers.splice(insertIdx, 0, newLayer);
+
       return pushHistory(
         prev,
         {
           ...prev.present,
-          bgMeta: { id: name.toLowerCase(), name, url, width: 640, height: 400, isCustom },
-          settings: nextSettings,
+          stackLayers: nextLayers,
+          settings: {
+            ...prev.present.settings,
+            backgroundVisible: slot === 'background' ? true : prev.present.settings.backgroundVisible,
+            layer3Visible: slot === 'layer3' ? true : prev.present.settings.layer3Visible,
+          },
         },
         Date.now(),
         { forceNewStep: true }
@@ -444,23 +838,202 @@ export default function App() {
     });
   }, []);
 
-  const handleSelectLayer3 = useCallback((url: string, name: string, isCustom = false) => {
-    setLayer3History((prev) =>
-      addToImageHistory(prev, { id: `l3-${Date.now()}`, name, url, usedAt: Date.now() })
-    );
-    setHistory((prev) =>
-      pushHistory(
+  const handleUpdateStackLayer = useCallback(
+    (id: string, patch: Partial<StackLayer>, forceNewStep = false) => {
+      if (patch.url) {
+        const target = stackLayersRef.current.find((l) => l.id === id);
+        const kind = patch.mediaKind ?? detectMediaKind(patch.name ?? '', patch.url);
+        const item: ImageHistoryItem = {
+          id: `hist-${Date.now()}`,
+          name: patch.name ?? target?.name ?? 'Media',
+          url: patch.url,
+          usedAt: Date.now(),
+          mediaKind: kind,
+        };
+        if (target?.slot === 'layer3') {
+          setLayer3History((prev) => addToImageHistory(prev, item));
+        } else {
+          setBgHistory((prev) => addToImageHistory(prev, item));
+        }
+      }
+
+      setHistory((prev) => {
+        const target = prev.present.stackLayers.find((l) => l.id === id);
+        if (!target) return prev;
+        const nextLayers = prev.present.stackLayers.map((l) =>
+          l.id === id ? { ...l, ...patch } : l
+        );
+        const firstBg = nextLayers.find((l) => l.slot === 'background');
+        const firstL3 = nextLayers.find((l) => l.slot === 'layer3');
+
+        const nextSettings: SnipSettings = patch.url
+          ? {
+              ...prev.present.settings,
+              backgroundVisible: target.slot === 'background' ? true : prev.present.settings.backgroundVisible,
+              layer3Visible: target.slot === 'layer3' ? true : prev.present.settings.layer3Visible,
+            }
+          : prev.present.settings;
+
+        return pushHistory(
+          prev,
+          {
+            ...prev.present,
+            stackLayers: nextLayers,
+            bgMeta:
+              firstBg && firstBg.id === id && patch.url
+                ? {
+                    ...prev.present.bgMeta,
+                    id: (patch.name ?? firstBg.name).toLowerCase(),
+                    name: patch.name ?? firstBg.name,
+                    url: patch.url,
+                    mediaKind: patch.mediaKind ?? firstBg.mediaKind,
+                    isCustom: patch.isCustom ?? firstBg.isCustom,
+                  }
+                : prev.present.bgMeta,
+            layer3Meta:
+              firstL3 && firstL3.id === id && patch.url
+                ? {
+                    ...prev.present.layer3Meta,
+                    id: (patch.name ?? firstL3.name).toLowerCase(),
+                    name: patch.name ?? firstL3.name,
+                    url: patch.url,
+                    mediaKind: patch.mediaKind ?? firstL3.mediaKind,
+                    isCustom: patch.isCustom ?? firstL3.isCustom,
+                  }
+                : prev.present.layer3Meta,
+            settings: nextSettings,
+          },
+          Date.now(),
+          { forceNewStep }
+        );
+      });
+    },
+    []
+  );
+
+  const handleDeleteStackLayer = useCallback((id: string) => {
+    setHistory((prev) => {
+      if (prev.present.stackLayers.length <= 1) return prev;
+      const nextLayers = prev.present.stackLayers.filter((l) => l.id !== id);
+      const hasL3 = nextLayers.some((l) => l.slot === 'layer3');
+      setSelectedLayerId((cur) => (cur === id ? nextLayers[0]?.id ?? null : cur));
+      return pushHistory(
         prev,
         {
           ...prev.present,
-          layer3Meta: { id: name.toLowerCase(), name, url, width: 640, height: 400, isCustom },
-          settings: { ...prev.present.settings, layer3Visible: true },
+          stackLayers: nextLayers,
+          settings: hasL3 ? prev.present.settings : { ...prev.present.settings, layer3Visible: false },
         },
         Date.now(),
         { forceNewStep: true }
-      )
-    );
+      );
+    });
   }, []);
+
+  const handleReorderStackLayer = useCallback(
+    (draggedId: string, targetId: string, position: 'before' | 'after') => {
+      setHistory((prev) => {
+        const nextLayers = reorderStackLayers(prev.present.stackLayers, draggedId, targetId, position);
+        const target = prev.present.stackLayers.find((l) => l.id === targetId);
+        return pushHistory(
+          prev,
+          {
+            ...prev.present,
+            stackLayers: nextLayers,
+            settings:
+              target?.slot === 'layer3'
+                ? { ...prev.present.settings, layer3Visible: true }
+                : prev.present.settings,
+          },
+          Date.now(),
+          { forceNewStep: true }
+        );
+      });
+    },
+    []
+  );
+
+  const handleStepStackLayer = useCallback((id: string, direction: 'up' | 'down') => {
+    setHistory((prev) => {
+      const nextLayers = stepStackLayer(prev.present.stackLayers, id, direction);
+      const hasVisibleL3 = nextLayers.some((l) => l.slot === 'layer3' && l.visible);
+      return pushHistory(
+        prev,
+        {
+          ...prev.present,
+          stackLayers: nextLayers,
+          settings: hasVisibleL3 ? { ...prev.present.settings, layer3Visible: true } : prev.present.settings,
+        },
+        Date.now(),
+        { forceNewStep: true }
+      );
+    });
+  }, []);
+
+  const handleMoveStackLayerToSlot = useCallback((id: string, slot: LayerSlot) => {
+    setHistory((prev) => {
+      const nextLayers = moveStackLayerToSlot(prev.present.stackLayers, id, slot, 'end');
+      return pushHistory(
+        prev,
+        {
+          ...prev.present,
+          stackLayers: nextLayers,
+          settings: {
+            ...prev.present.settings,
+            backgroundVisible: slot === 'background' ? true : prev.present.settings.backgroundVisible,
+            layer3Visible: slot === 'layer3' ? true : prev.present.settings.layer3Visible,
+          },
+        },
+        Date.now(),
+        { forceNewStep: true }
+      );
+    });
+  }, []);
+
+  const handleSaveCustomPreset = useCallback(
+    (record: CustomPresetRecord, applyTarget?: 'bg' | 'layer3' | 'overlay' | 'selected') => {
+      setCustomPresets((prev) => {
+        const idx = prev.findIndex((p) => p.id === record.id);
+        if (idx === -1) return [record, ...prev];
+        return prev.map((p) => (p.id === record.id ? record : p));
+      });
+
+      if (!applyTarget) return;
+      if (applyTarget === 'selected' && selectedLayerId) {
+        handleUpdateStackLayer(
+          selectedLayerId,
+          { url: record.url, name: record.name, mediaKind: 'image', isCustom: true, visible: true },
+          true
+        );
+      } else if (applyTarget === 'overlay' && record.category === 'shape') {
+        handleSelectDesign(record.url, record.name, true, 'image');
+      } else if (applyTarget === 'layer3') {
+        handleSelectLayer3(record.url, record.name, false, 'image');
+      } else {
+        handleSelectBg(record.url, record.name, false, 'image');
+      }
+    },
+    [selectedLayerId, handleUpdateStackLayer, handleSelectDesign, handleSelectLayer3, handleSelectBg]
+  );
+
+  const handleDeleteCustomPreset = useCallback((id: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+
+  const handleDropMedia = useCallback(
+    (url: string, name: string, kind: 'gif' | 'video') => {
+      if (selectedLayerId) {
+        handleUpdateStackLayer(
+          selectedLayerId,
+          { url, name, mediaKind: kind, isCustom: true, visible: true },
+          true
+        );
+      } else {
+        handleSelectBg(url, name, true, kind);
+      }
+    },
+    [selectedLayerId, handleUpdateStackLayer, handleSelectBg]
+  );
 
   const handleApplyTextPreset = useCallback((preset: TextPresetItem) => {
     setView('word');
@@ -492,6 +1065,8 @@ export default function App() {
   }, []);
 
   const handleResetSettings = useCallback(() => {
+    setSelectedLayerId('layer-bg-1');
+    setOriginalCanvasDims({ width: 738, height: 414 });
     setHistory((prev) =>
       pushHistory(prev, { ...INITIAL_SNAPSHOT }, Date.now(), { forceNewStep: true })
     );
@@ -529,17 +1104,24 @@ export default function App() {
     );
   }, []);
 
+  const primaryBgDrawable = bgSources[0]?.drawable ?? bgImage;
+  const primaryLayer3Drawable = settings.layer3Visible
+    ? layer3Sources[0]?.drawable ?? layer3Image
+    : null;
+
   // Only recompute canvas layer when actual rendering inputs change (NOT on splitRatio or showTransformBox!)
   const renderSettings = settings;
   const computedLayer = useMemo(() => {
-    if (!bgImage) return null;
+    if (!primaryBgDrawable) return null;
     const effectiveStudio = view === 'studio' || (view === 'animate' && settings.animateSource === 'studio');
     if (effectiveStudio && !designImage) return null;
     void fontTick;
     return computeSnipLayer({
       designImage,
-      bgImage,
-      layer3Image: settings.layer3Visible ? layer3Image : null,
+      bgImage: primaryBgDrawable,
+      layer3Image: primaryLayer3Drawable,
+      bgSources,
+      layer3Sources: settings.layer3Visible ? layer3Sources : [],
       view,
       settings: renderSettings,
       manualStrokes,
@@ -547,11 +1129,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     designImage,
-    bgImage,
-    layer3Image,
+    primaryBgDrawable,
+    primaryLayer3Drawable,
+    bgSources,
+    layer3Sources,
     view,
     manualStrokes,
     fontTick,
+    settings.canvasWidth,
+    settings.canvasHeight,
+    settings.canvasAspectLocked,
     settings.algorithm,
     settings.threshold,
     settings.contrast,
@@ -651,11 +1238,15 @@ export default function App() {
             designMeta={designMeta}
             bgMeta={bgMeta}
             layer3Meta={layer3Meta}
+            stackLayers={stackLayers}
+            selectedLayerId={selectedLayerId}
+            customPresets={customPresets}
             bgHistory={bgHistory}
             overlayHistory={overlayHistory}
             layer3History={layer3History}
             palette={computedLayer?.palette ?? null}
             manualStrokeCount={manualStrokes.length}
+            originalCanvasDims={originalCanvasDims}
             customFonts={customFonts}
             onAddCustomFont={handleAddCustomFont}
             onRemoveCustomFont={handleRemoveCustomFont}
@@ -664,6 +1255,15 @@ export default function App() {
             onSelectDesign={handleSelectDesign}
             onSelectBg={handleSelectBg}
             onSelectLayer3={handleSelectLayer3}
+            onSelectStackLayer={setSelectedLayerId}
+            onAddStackLayer={handleAddStackLayer}
+            onUpdateStackLayer={handleUpdateStackLayer}
+            onDeleteStackLayer={handleDeleteStackLayer}
+            onReorderStackLayer={handleReorderStackLayer}
+            onStepStackLayer={handleStepStackLayer}
+            onMoveStackLayerToSlot={handleMoveStackLayerToSlot}
+            onSaveCustomPreset={handleSaveCustomPreset}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
             onApplyTextPreset={handleApplyTextPreset}
             onResetSettings={handleResetSettings}
             onUndoStroke={handleUndo}
@@ -696,7 +1296,10 @@ export default function App() {
           onChange={handlePatchSettings}
           onPatchTransform={handlePatchTransform}
           onAddManualStroke={handleAddManualStroke}
-          onDropImage={(url, name) => handleSelectDesign(url, name, true)}
+          onDropImage={(url, name) => handleSelectDesign(url, name, true, 'image')}
+          onDropMedia={handleDropMedia}
+          hasAnimatedMedia={hasAnimatedMedia}
+          onUpdateLiveMedia={handleUpdateLiveMedia}
         />
       </div>
 
@@ -704,8 +1307,10 @@ export default function App() {
         open={exportOpen}
         onClose={() => setExportOpen(false)}
         designImage={designImage}
-        bgImage={bgImage}
-        layer3Image={settings.layer3Visible ? layer3Image : null}
+        bgImage={primaryBgDrawable}
+        layer3Image={primaryLayer3Drawable}
+        bgSources={bgSources}
+        layer3Sources={settings.layer3Visible ? layer3Sources : []}
         designName={view === 'word' ? settings.wordText || 'word' : designMeta.name}
         view={view}
         settings={settings}

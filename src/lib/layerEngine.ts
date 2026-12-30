@@ -90,7 +90,31 @@ export function reorderStackLayers(
   return next;
 }
 
-/** Move a layer up or down by one slot within the full list (accessible keyboard/button fallback). */
+/**
+ * Compute N equal left-to-right slices across a specific horizontal span [xStart..xEnd]
+ * (e.g., the text/shape cutout bounds for Layer 3 Inside, or full canvas [0..width] for Background / Around).
+ */
+export function computeBoundedSlices(
+  count: number,
+  xStart: number,
+  xEnd: number,
+  canvasH: number
+): SliceRect[] {
+  const safeCount = Math.max(1, Math.floor(count));
+  const left = Math.round(xStart);
+  const span = Math.max(safeCount, Math.round(xEnd - xStart));
+  const safeH = Math.max(1, Math.round(canvasH));
+  const slices: SliceRect[] = [];
+
+  for (let i = 0; i < safeCount; i++) {
+    const x0 = left + Math.round((i * span) / safeCount);
+    const x1 = left + Math.round(((i + 1) * span) / safeCount);
+    slices.push({ x: x0, y: 0, w: Math.max(1, x1 - x0), h: safeH });
+  }
+  return slices;
+}
+
+/** Move a layer up or down by one slot within the full list, swapping slots when crossing a boundary. */
 export function stepStackLayer(
   layers: StackLayer[],
   layerId: string,
@@ -101,9 +125,45 @@ export function stepStackLayer(
   const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
   if (swapIdx < 0 || swapIdx >= layers.length) return layers;
   const next = [...layers];
-  const tmp = next[idx];
-  next[idx] = { ...next[swapIdx], slot: tmp.slot === next[swapIdx].slot ? next[swapIdx].slot : next[swapIdx].slot };
-  next[swapIdx] = tmp;
+  const moved = next[idx];
+  const neighbor = next[swapIdx];
+  next[idx] = { ...neighbor, slot: moved.slot };
+  next[swapIdx] = { ...moved, slot: neighbor.slot };
+  return next;
+}
+
+/** Move a layer into a specific slot (used by slot header drop zones and quick slot buttons). */
+export function moveStackLayerToSlot(
+  layers: StackLayer[],
+  layerId: string,
+  targetSlot: LayerSlot,
+  position: 'start' | 'end' = 'end'
+): StackLayer[] {
+  const idx = layers.findIndex((l) => l.id === layerId);
+  if (idx === -1) return layers;
+  const next = [...layers];
+  const [moved] = next.splice(idx, 1);
+  const updated: StackLayer = { ...moved, slot: targetSlot };
+  if (position === 'start') {
+    const firstInSlot = next.findIndex((l) => l.slot === targetSlot);
+    if (firstInSlot === -1) {
+      if (targetSlot === 'background') next.unshift(updated);
+      else next.push(updated);
+    } else {
+      next.splice(firstInSlot, 0, updated);
+    }
+  } else {
+    let lastInSlot = -1;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i].slot === targetSlot) lastInSlot = i;
+    }
+    if (lastInSlot === -1) {
+      if (targetSlot === 'background') next.unshift(updated);
+      else next.push(updated);
+    } else {
+      next.splice(lastInSlot + 1, 0, updated);
+    }
+  }
   return next;
 }
 

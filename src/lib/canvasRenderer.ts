@@ -21,6 +21,13 @@ import {
   parseHexColor,
   rgbaToLuminance,
 } from './snipEngine';
+import {
+  computeBoundedSlices,
+  computeSplitSlices,
+  resolveCanvasDimensions,
+  type StackLayer,
+} from './layerEngine';
+import { getDrawableDimensions } from './mediaManager';
 import type { EvaluatedMotionFrame } from './animationEngine';
 import type {
   BackdropMode,
@@ -37,6 +44,12 @@ import type {
 
 export { getFontSpec };
 
+export interface ResolvedLayerSource {
+  layer: StackLayer;
+  drawable: CanvasImageSource;
+  isAnimated?: boolean;
+}
+
 export interface ComputedSnipLayer {
   width: number;
   height: number;
@@ -50,6 +63,8 @@ export interface ComputedSnipLayer {
   halftoneDots: HalftoneDot[] | null;
   palette: SampledPalette;
   stats: SnipStats;
+  /** Optional cached alpha mask canvas for fast live GIF/video recompositing */
+  cutoutMaskCanvas: HTMLCanvasElement | null;
 }
 
 const MAX_WORKING_SIDE = 720;
@@ -105,9 +120,9 @@ export function getWorkingSize(
   };
 }
 
-function drawFittedImage(
+function drawFittedSource(
   ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
+  src: CanvasImageSource,
   width: number,
   height: number,
   fit: FillFitMode,
@@ -115,16 +130,8 @@ function drawFittedImage(
   offsetX: number,
   offsetY: number
 ): void {
-  const rect = computeFillRect(
-    width,
-    height,
-    img.naturalWidth || img.width,
-    img.naturalHeight || img.height,
-    fit,
-    scale,
-    offsetX,
-    offsetY
-  );
+  const { width: srcW, height: srcH } = getDrawableDimensions(src);
+  const rect = computeFillRect(width, height, srcW, srcH, fit, scale, offsetX, offsetY);
 
   if (fit === 'tile') {
     const tileW = Math.max(12, rect.w);
@@ -133,12 +140,84 @@ function drawFittedImage(
     const startY = ((rect.y % tileH) + tileH) % tileH - tileH;
     for (let y = startY; y < height + tileH; y += tileH) {
       for (let x = startX; x < width + tileW; x += tileW) {
-        ctx.drawImage(img, x, y, tileW, tileH);
+        ctx.drawImage(src, x, y, tileW, tileH);
       }
     }
   } else {
-    ctx.drawImage(img, rect.x, rect.y, rect.w, rect.h);
+    ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h);
   }
+}
+
+/**
+ * Draw 1 or more layers sharing a slot, slicing equally left-to-right when count > 1.
+ * When horizontalBounds is provided (e.g. Layer 3 Inside text/shape cutout), the slices divide
+ * that exact visual span so every layer gets equal visible representation!
+ */
+export function renderSlotLayersToCanvas(
+  canvas: HTMLCanvasElement,
+  sources: ResolvedLayerSource[],
+  width: number,
+  height: number,
+  options?: {
+    filter?: string;
+    horizontalBounds?: { xStart: number; xEnd: number } | null;
+    applyOpacity?: boolean;
+  }
+): void {
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = Math.max(1, Math.round(width));
+    canvas.height = Math.max(1, Math.round(height));
+  }
+  const ctx = getCtx(canvas);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (sources.length === 0) return;
+
+  const filter = options?.filter ?? 'none';
+  ctx.filter = filter;
+
+  if (sources.length === 1) {
+    const { layer, drawable } = sources[0];
+    ctx.save();
+    if (options?.applyOpacity !== false) {
+      ctx.globalAlpha = Math.max(0.05, Math.min(1, layer.opacity));
+    }
+    drawFittedSource(ctx, drawable, width, height, layer.fit, layer.scale, layer.offsetX, layer.offsetY);
+    ctx.restore();
+    ctx.filter = 'none';
+    return;
+  }
+
+  const slices = options?.horizontalBounds
+    ? computeBoundedSlices(sources.length, options.horizontalBounds.xStart, options.horizontalBounds.xEnd, height)
+    : computeSplitSlices(sources.length, width, height);
+
+  // If slices are bounded inside a cutout, extend outermost edges to canvas borders so
+  // slightly wider strokes/shadows never leave empty gaps.
+  sources.forEach(({ layer, drawable }, idx) => {
+    const sl = slices[idx];
+    const clipX = options?.horizontalBounds && idx === 0 ? 0 : sl.x;
+    const clipRight =
+      options?.horizontalBounds && idx === sources.length - 1 ? width : sl.x + sl.w;
+    const clipW = Math.max(1, clipRight - clipX);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clipX, 0, clipW, height);
+    ctx.clip();
+    if (options?.applyOpacity !== false) {
+      ctx.globalAlpha = Math.max(0.05, Math.min(1, layer.opacity));
+    }
+    // Draw media centered/fitted inside its slice or across full frame when tiling
+    if (layer.fit === 'tile') {
+      drawFittedSource(ctx, drawable, width, height, layer.fit, layer.scale, layer.offsetX, layer.offsetY);
+    } else {
+      ctx.translate(sl.x, 0);
+      drawFittedSource(ctx, drawable, sl.w, height, layer.fit, layer.scale, layer.offsetX, layer.offsetY);
+    }
+    ctx.restore();
+  });
+
+  ctx.filter = 'none';
 }
 
 /**
@@ -159,34 +238,58 @@ function buildFilterString(settings: SnipSettings, includeBlur = true): string {
 }
 
 /** Palette cache keyed by image source + size so palette extraction doesn't rerun on slider drags */
-const paletteCache = new WeakMap<HTMLImageElement, SampledPalette>();
+const paletteCache = new WeakMap<object, SampledPalette>();
 
-function getOrExtractPalette(img: HTMLImageElement): SampledPalette {
-  const cached = paletteCache.get(img);
+function getOrExtractPalette(src: CanvasImageSource): SampledPalette {
+  const cached = paletteCache.get(src as object);
   if (cached) return cached;
 
-  const sw = Math.min(160, img.naturalWidth || img.width || 160);
-  const sh = Math.min(160, img.naturalHeight || img.height || 160);
+  const { width: rawW, height: rawH } = getDrawableDimensions(src);
+  const sw = Math.min(160, rawW || 160);
+  const sh = Math.min(160, rawH || 160);
   const tiny = createCanvas(sw, sh);
   const tCtx = getCtx(tiny, true);
-  tCtx.drawImage(img, 0, 0, sw, sh);
-  const palette = extractImagePalette(tCtx.getImageData(0, 0, sw, sh).data, sw, sh);
-  paletteCache.set(img, palette);
-  return palette;
+  try {
+    tCtx.drawImage(src, 0, 0, sw, sh);
+    const palette = extractImagePalette(tCtx.getImageData(0, 0, sw, sh).data, sw, sh);
+    if (typeof HTMLVideoElement === 'undefined' || !(src instanceof HTMLVideoElement)) {
+      paletteCache.set(src as object, palette);
+    }
+    return palette;
+  } catch {
+    return {
+      dark: { r: 16, g: 24, b: 20 },
+      darkHex: '#101814',
+      light: { r: 220, g: 235, b: 210 },
+      lightHex: '#dcebd2',
+      accent: { r: 44, g: 138, b: 36 },
+      accentHex: '#2c8a24',
+      mid: { r: 110, g: 132, b: 118 },
+      midHex: '#6e8476',
+    };
+  }
 }
 
 export function renderBackgroundCanvas(
-  bgImage: HTMLImageElement,
+  bgSource: CanvasImageSource,
   width: number,
   height: number,
-  settings: SnipSettings
+  settings: SnipSettings,
+  bgSources?: ResolvedLayerSource[]
 ): HTMLCanvasElement {
   const canvas = createCanvas(width, height);
+  if (bgSources && bgSources.length > 0) {
+    renderSlotLayersToCanvas(canvas, bgSources, width, height, {
+      filter: buildFilterString(settings, true),
+      applyOpacity: true,
+    });
+    return canvas;
+  }
   const ctx = getCtx(canvas, true);
   ctx.filter = buildFilterString(settings, true);
-  drawFittedImage(
+  drawFittedSource(
     ctx,
-    bgImage,
+    bgSource,
     width,
     height,
     settings.fillFit,
@@ -735,53 +838,99 @@ function applyGradientOverlay(
  */
 export function computeSnipLayer(options: {
   designImage: HTMLImageElement | null;
-  bgImage: HTMLImageElement;
-  layer3Image?: HTMLImageElement | null;
+  bgImage: CanvasImageSource;
+  layer3Image?: CanvasImageSource | null;
+  bgSources?: ResolvedLayerSource[];
+  layer3Sources?: ResolvedLayerSource[];
   view: WorkspaceView;
   settings: SnipSettings;
   manualStrokes: ManualStroke[];
   scaleMultiplier?: number;
 }): ComputedSnipLayer {
-  const { designImage, bgImage, layer3Image = null, view, settings, manualStrokes } = options;
+  const {
+    designImage,
+    bgImage,
+    layer3Image = null,
+    bgSources,
+    layer3Sources,
+    view,
+    settings,
+    manualStrokes,
+  } = options;
   const effectiveView: WorkspaceView = view === 'animate' ? settings.animateSource : view;
-  const bgNaturalW = bgImage.naturalWidth || bgImage.width || 1024;
-  const bgNaturalH = bgImage.naturalHeight || bgImage.height || 1024;
+  const bgDims = getDrawableDimensions(bgImage);
+  const bgNaturalW = bgDims.width || 738;
+  const bgNaturalH = bgDims.height || 414;
   const designNaturalW = designImage ? designImage.naturalWidth || designImage.width : bgNaturalW;
   const designNaturalH = designImage ? designImage.naturalHeight || designImage.height : bgNaturalH;
 
   const useBackgroundFrame =
     effectiveView === 'word' || effectiveView === 'manual' || settings.frameMode === 'background';
-  const baseW = useBackgroundFrame ? bgNaturalW : designNaturalW;
-  const baseH = useBackgroundFrame ? bgNaturalH : designNaturalH;
+  const fallbackW = useBackgroundFrame ? bgNaturalW : designNaturalW;
+  const fallbackH = useBackgroundFrame ? bgNaturalH : designNaturalH;
 
   const workingCap = effectiveView === 'word' ? 960 : 720;
-  const maxSide =
-    options.scaleMultiplier && options.scaleMultiplier > 1
-      ? Math.round(Math.max(baseW, baseH) * options.scaleMultiplier)
-      : Math.max(640, Math.min(workingCap, Math.max(baseW, baseH)));
+  const resolved = resolveCanvasDimensions(
+    fallbackW,
+    fallbackH,
+    settings.canvasWidth,
+    settings.canvasHeight,
+    workingCap
+  );
 
-  const { width, height } = getWorkingSize(baseW, baseH, Math.min(2000, maxSide));
+  const scaleMult = options.scaleMultiplier && options.scaleMultiplier > 1 ? options.scaleMultiplier : 1;
+  const width = Math.min(2400, Math.round(resolved.width * scaleMult));
+  const height = Math.min(2400, Math.round(resolved.height * scaleMult));
 
   const palette = getOrExtractPalette(bgImage);
-  const bgCanvas = renderBackgroundCanvas(bgImage, width, height, settings);
+  const bgCanvas = renderBackgroundCanvas(bgImage, width, height, settings, bgSources);
 
-  // Build Layer 3 canvas only if visible & loaded
+  // Pre-render overlay bounds so Layer 3 Inside slicing can cut cleanly across the visual text/shape space
+  const {
+    canvas: designCanvas,
+    alphaMaskCanvas,
+    bounds: overlayBounds,
+  } = view === 'manual'
+    ? {
+        canvas: createCanvas(width, height),
+        alphaMaskCanvas: null,
+        bounds: { cx: width * 0.5, cy: height * 0.5, w: width, h: height },
+      }
+    : renderTransformedOverlay(designImage, width, height, view, settings);
+
+  // Build Layer 3 canvas if any layer3Sources are visible OR legacy layer3Image is active
+  const hasLayer3Sources = Boolean(layer3Sources && layer3Sources.length > 0);
+  const layer3Active = hasLayer3Sources || Boolean(settings.layer3Visible && layer3Image);
   let layer3Canvas: HTMLCanvasElement | null = null;
-  if (settings.layer3Visible && layer3Image) {
+  if (layer3Active) {
     layer3Canvas = createCanvas(width, height);
-    const l3Ctx = getCtx(layer3Canvas);
-    l3Ctx.globalAlpha = Math.max(0.05, Math.min(1, settings.layer3Opacity));
-    drawFittedImage(
-      l3Ctx,
-      layer3Image,
-      width,
-      height,
-      settings.layer3Fit,
-      settings.layer3Scale,
-      0,
-      0
-    );
-    l3Ctx.globalAlpha = 1;
+    if (hasLayer3Sources && layer3Sources) {
+      const horizBounds =
+        settings.layer3Target === 'inside' && view !== 'manual' && overlayBounds.w > 24
+          ? {
+              xStart: Math.max(0, overlayBounds.cx - overlayBounds.w * 0.5),
+              xEnd: Math.min(width, overlayBounds.cx + overlayBounds.w * 0.5),
+            }
+          : null;
+      renderSlotLayersToCanvas(layer3Canvas, layer3Sources, width, height, {
+        horizontalBounds: horizBounds,
+        applyOpacity: true,
+      });
+    } else if (layer3Image) {
+      const l3Ctx = getCtx(layer3Canvas);
+      l3Ctx.globalAlpha = Math.max(0.05, Math.min(1, settings.layer3Opacity));
+      drawFittedSource(
+        l3Ctx,
+        layer3Image,
+        width,
+        height,
+        settings.layer3Fit,
+        settings.layer3Scale,
+        0,
+        0
+      );
+      l3Ctx.globalAlpha = 1;
+    }
   }
 
   // Decide which source image fills the INSIDE of the cutout vs stays OUTSIDE
@@ -846,6 +995,7 @@ export function computeSnipLayer(options: {
       ribbonPath: null,
       halftoneDots: null,
       palette,
+      cutoutMaskCanvas: null,
       stats: {
         width,
         height,
@@ -858,11 +1008,7 @@ export function computeSnipLayer(options: {
     };
   }
 
-  const {
-    canvas: designCanvas,
-    alphaMaskCanvas,
-    bounds: overlayBounds,
-  } = renderTransformedOverlay(designImage, width, height, view, settings);
+  let cutoutMaskCanvas: HTMLCanvasElement | null = null;
 
   let maskBuffer: Uint8Array | null = null;
   let ribbonPath: Point[] | null = null;
@@ -886,6 +1032,7 @@ export function computeSnipLayer(options: {
       ribbonPath: null,
       halftoneDots: null,
       palette,
+      cutoutMaskCanvas: null,
       stats: {
         width,
         height,
@@ -916,6 +1063,7 @@ export function computeSnipLayer(options: {
     } else {
       mCtx.drawImage(alphaMaskCanvas, 0, 0);
     }
+    cutoutMaskCanvas = maskCanvas;
 
     const compositeBlend = toCompositeOp(settings.finish);
 
@@ -1206,6 +1354,13 @@ export function computeSnipLayer(options: {
     }
   }
 
+  // Build cached alpha silhouette for fast live video/GIF recompositing in Studio mode
+  if (!cutoutMaskCanvas && settings.overlayVisible && settings.backgroundVisible && effectiveView !== 'word') {
+    const tmpMask = createCanvas(width, height);
+    getCtx(tmpMask).drawImage(cutoutCanvas, 0, 0);
+    cutoutMaskCanvas = tmpMask;
+  }
+
   return {
     width,
     height,
@@ -1218,6 +1373,7 @@ export function computeSnipLayer(options: {
     ribbonPath,
     halftoneDots,
     palette,
+    cutoutMaskCanvas,
     stats: {
       width,
       height,
@@ -1718,4 +1874,80 @@ export function renderAnimatedStageCanvas(
   ctx.restore();
 
   drawVignette(ctx, width, height, settings.adjVignette);
+}
+
+/**
+ * Fast GPU-only updater for animated GIF / MP4 layers.
+ * Refreshes bgCanvas, layer3Canvas, and re-clips cutoutCanvas against the cached alpha mask
+ * without running expensive CPU stencil/contour/ribbon tracing on every frame.
+ */
+export function updateLiveMediaFrames(
+  layer: ComputedSnipLayer,
+  view: WorkspaceView,
+  settings: SnipSettings,
+  bgSources: ResolvedLayerSource[],
+  layer3Sources: ResolvedLayerSource[]
+): void {
+  const { width, height } = layer;
+  const effectiveView: WorkspaceView = view === 'animate' ? settings.animateSource : view;
+
+  if (bgSources.length > 0) {
+    renderSlotLayersToCanvas(layer.bgCanvas, bgSources, width, height, {
+      filter: buildFilterString(settings, true),
+      applyOpacity: true,
+    });
+  }
+
+  if (layer3Sources.length > 0) {
+    if (!layer.layer3Canvas) {
+      layer.layer3Canvas = createCanvas(width, height);
+    }
+    const horizBounds =
+      settings.layer3Target === 'inside' && view !== 'manual' && layer.overlayBounds.w > 24
+        ? {
+            xStart: Math.max(0, layer.overlayBounds.cx - layer.overlayBounds.w * 0.5),
+            xEnd: Math.min(width, layer.overlayBounds.cx + layer.overlayBounds.w * 0.5),
+          }
+        : null;
+    renderSlotLayersToCanvas(layer.layer3Canvas, layer3Sources, width, height, {
+      horizontalBounds: horizBounds,
+      applyOpacity: true,
+    });
+  }
+
+  // Re-clip cutout texture against cached mask if we're in pure cutout/tint mode
+  if (!settings.overlayVisible) {
+    if (settings.backgroundVisible) {
+      const cCtx = getCtx(layer.cutoutCanvas);
+      cCtx.clearRect(0, 0, width, height);
+      cCtx.drawImage(layer.bgCanvas, 0, 0);
+    }
+    return;
+  }
+
+  if (
+    view !== 'manual' &&
+    settings.backgroundVisible &&
+    layer.cutoutMaskCanvas &&
+    settings.finish === 'pure' &&
+    !(effectiveView === 'word' && settings.wordFillMode === 'solid') &&
+    !(effectiveView === 'word' && (settings.wordOutlineEnabled || settings.wordShadowEnabled))
+  ) {
+    const insideSrc =
+      layer.layer3Canvas && settings.layer3Target === 'inside' ? layer.layer3Canvas : layer.bgCanvas;
+    const cCtx = getCtx(layer.cutoutCanvas);
+    cCtx.clearRect(0, 0, width, height);
+    cCtx.drawImage(insideSrc, 0, 0);
+    if (effectiveView === 'word' && settings.wordFillMode === 'tint') {
+      cCtx.save();
+      cCtx.globalAlpha = settings.wordTintStrength;
+      cCtx.fillStyle = settings.wordColor;
+      cCtx.fillRect(0, 0, width, height);
+      cCtx.restore();
+    }
+    cCtx.globalCompositeOperation = 'destination-in';
+    cCtx.drawImage(layer.cutoutMaskCanvas, 0, 0);
+    cCtx.globalCompositeOperation = 'source-over';
+    applyGradientOverlay(cCtx, width, height, settings);
+  }
 }

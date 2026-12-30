@@ -5,6 +5,7 @@ import {
   buildExportSvg,
   computeSnipLayer,
   triggerDownload,
+  type ResolvedLayerSource,
 } from '../lib/canvasRenderer';
 import type {
   BackdropMode,
@@ -17,8 +18,10 @@ interface ExportDialogProps {
   open: boolean;
   onClose: () => void;
   designImage: HTMLImageElement | null;
-  bgImage: HTMLImageElement | null;
-  layer3Image: HTMLImageElement | null;
+  bgImage: CanvasImageSource | null;
+  layer3Image: CanvasImageSource | null;
+  bgSources?: ResolvedLayerSource[];
+  layer3Sources?: ResolvedLayerSource[];
   designName: string;
   view: WorkspaceView;
   settings: SnipSettings;
@@ -31,6 +34,8 @@ export function ExportDialog({
   designImage,
   bgImage,
   layer3Image,
+  bgSources,
+  layer3Sources,
   designName,
   view,
   settings,
@@ -66,6 +71,8 @@ export function ExportDialog({
       designImage,
       bgImage,
       layer3Image,
+      bgSources,
+      layer3Sources,
       view,
       settings,
       manualStrokes,
