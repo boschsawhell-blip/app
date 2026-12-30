@@ -19,6 +19,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  Type,
   Undo2,
   Unlink2,
   Upload,
@@ -90,6 +91,10 @@ interface ControlsPanelProps {
   onAddStackLayer: (slot: LayerSlot) => void;
   onUpdateStackLayer: (id: string, patch: Partial<StackLayer>, forceNewStep?: boolean) => void;
   onDeleteStackLayer: (id: string) => void;
+  onClearSlot: (slot: LayerSlot) => void;
+  onDeleteOverlayLayer: () => void;
+  onWipeAllLayers: () => void;
+  onAddNewText: () => void;
   onReorderStackLayer: (draggedId: string, targetId: string, position: 'before' | 'after') => void;
   onStepStackLayer: (id: string, direction: 'up' | 'down') => void;
   onMoveStackLayerToSlot: (id: string, slot: LayerSlot) => void;
@@ -384,6 +389,10 @@ export function ControlsPanel({
   onAddStackLayer,
   onUpdateStackLayer,
   onDeleteStackLayer,
+  onClearSlot,
+  onDeleteOverlayLayer,
+  onWipeAllLayers,
+  onAddNewText,
   onReorderStackLayer,
   onStepStackLayer,
   onMoveStackLayerToSlot,
@@ -686,17 +695,15 @@ export function ControlsPanel({
                 <EyeOff className="h-3 w-3 text-[#9ca39e]" aria-hidden="true" />
               )}
             </button>
-            {(layer.slot === 'layer3' || slotLayers.length > 1) && (
-              <button
-                type="button"
-                aria-label={`Remove ${layer.name}`}
-                title="Remove layer"
-                onClick={() => onDeleteStackLayer(layer.id)}
-                className="inline-flex h-6 w-6 items-center justify-center rounded text-[#8b948e] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
-              >
-                <Trash2 className="h-3 w-3" aria-hidden="true" />
-              </button>
-            )}
+            <button
+              type="button"
+              aria-label={`Remove ${layer.name}`}
+              title="Remove layer"
+              onClick={() => onDeleteStackLayer(layer.id)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-[#8b948e] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+            </button>
           </div>
         </div>
 
@@ -2171,6 +2178,30 @@ export function ControlsPanel({
                 </button>
               </div>
 
+              {/* Quick actions: Add new text + Wipe all layers */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAddNewText();
+                    setTab('text');
+                  }}
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[#d6dbd4] bg-white px-2.5 text-[11px] font-semibold text-[#141816] transition-colors hover:border-[#166534] hover:bg-[#f4f8f5]"
+                >
+                  <Type className="h-3.5 w-3.5 text-[#166534]" aria-hidden="true" />
+                  <span>Add new text</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onWipeAllLayers}
+                  title="Remove all layers, overlay, and cutout strokes (Ctrl+Z to undo)"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[#ecd5d5] bg-[#fffafa] px-2.5 text-[11px] font-semibold text-[#b91c1c] transition-colors hover:border-[#b91c1c] hover:bg-[#fef2f2]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Wipe all layers</span>
+                </button>
+              </div>
+
               {/* Layer 1: Overlay / Text */}
               <div className="flex items-center gap-2.5 rounded-lg border border-[#e3e7e1] bg-[#fafbf9] p-2">
                 <div className="h-9 w-9 shrink-0 overflow-hidden rounded-md border border-[#d6dbd4] bg-white">
@@ -2189,7 +2220,14 @@ export function ControlsPanel({
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[11px] font-semibold text-[#141816]">
-                    1. {view === 'word' ? settings.wordText || 'Text' : 'Overlay cutout'}
+                    1.{' '}
+                    {!settings.overlayVisible
+                      ? view === 'word'
+                        ? 'Text (hidden/deleted)'
+                        : 'Overlay (hidden/deleted)'
+                      : view === 'word'
+                        ? settings.wordText || 'Text'
+                        : 'Overlay cutout'}
                   </p>
                   <p className="truncate font-mono text-[10px] text-[#6d7670] tabular-nums">
                     {view === 'word'
@@ -2228,6 +2266,15 @@ export function ControlsPanel({
                   ) : (
                     <EyeOff className="h-3 w-3 text-[#9ca39e]" aria-hidden="true" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Delete overlay layer"
+                  title="Delete overlay / cutout layer"
+                  onClick={onDeleteOverlayLayer}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#e0e4de] bg-white text-[#8b948e] hover:border-[#ecd5d5] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+                >
+                  <Trash2 className="h-3 w-3" aria-hidden="true" />
                 </button>
               </div>
 
@@ -2277,16 +2324,33 @@ export function ControlsPanel({
                         <EyeOff className="h-3 w-3 text-[#9ca39e]" aria-hidden="true" />
                       )}
                     </button>
+                    {bgLayers.length > 0 && (
+                      <button
+                        type="button"
+                        title="Delete all background layers"
+                        aria-label="Delete background layers"
+                        onClick={() => onClearSlot('background')}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#e0e4de] bg-white text-[#8b948e] hover:border-[#ecd5d5] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  {(() => {
-                    let visIdx = 0;
-                    return bgLayers.map((layer) => {
-                      const curVis = layer.visible ? visIdx++ : -1;
-                      return renderLayerRow(layer, bgLayers, curVis, visibleBgCount);
-                    });
-                  })()}
+                  {bgLayers.length === 0 ? (
+                    <p className="py-2 text-center text-[10px] text-[#7c857f]">
+                      No background layers — click + to add media
+                    </p>
+                  ) : (
+                    (() => {
+                      let visIdx = 0;
+                      return bgLayers.map((layer) => {
+                        const curVis = layer.visible ? visIdx++ : -1;
+                        return renderLayerRow(layer, bgLayers, curVis, visibleBgCount);
+                      });
+                    })()
+                  )}
                 </div>
               </div>
 
@@ -2340,6 +2404,17 @@ export function ControlsPanel({
                         <EyeOff className="h-3 w-3 text-[#9ca39e]" aria-hidden="true" />
                       )}
                     </button>
+                    {l3Layers.length > 0 && (
+                      <button
+                        type="button"
+                        title="Delete all Layer 3 fills"
+                        aria-label="Delete Layer 3 layers"
+                        onClick={() => onClearSlot('layer3')}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#e0e4de] bg-white text-[#8b948e] hover:border-[#ecd5d5] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -2376,6 +2451,30 @@ export function ControlsPanel({
                   )}
                 </div>
               </div>
+
+              {/* Manual cutout strokes layer row when present */}
+              {manualStrokeCount > 0 && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#e3e7e1] bg-[#fafbf9] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-[11px] font-semibold text-[#141816]">
+                      Cutout &amp; brush strokes
+                    </p>
+                    <p className="font-mono text-[10px] text-[#6d7670] tabular-nums">
+                      {manualStrokeCount} stroke{manualStrokeCount === 1 ? '' : 's'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Delete cutout strokes"
+                    title="Delete all cutout and brush strokes"
+                    onClick={onClearStrokes}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[#ecd5d5] bg-white px-2 text-[10px] font-semibold text-[#b91c1c] hover:bg-[#fef2f2]"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              )}
 
               <p className="text-[10px] leading-relaxed text-[#7c857f]">
                 Drag layers up/down to reorder or across slots to share space equally (top-to-bottom maps left-to-right). Supports PNG, JPG, WebP, SVG, GIF, MP4, WebM.

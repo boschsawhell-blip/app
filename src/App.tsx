@@ -913,8 +913,8 @@ export default function App() {
 
   const handleDeleteStackLayer = useCallback((id: string) => {
     setHistory((prev) => {
-      if (prev.present.stackLayers.length <= 1) return prev;
       const nextLayers = prev.present.stackLayers.filter((l) => l.id !== id);
+      const hasBg = nextLayers.some((l) => l.slot === 'background');
       const hasL3 = nextLayers.some((l) => l.slot === 'layer3');
       setSelectedLayerId((cur) => (cur === id ? nextLayers[0]?.id ?? null : cur));
       return pushHistory(
@@ -922,7 +922,95 @@ export default function App() {
         {
           ...prev.present,
           stackLayers: nextLayers,
-          settings: hasL3 ? prev.present.settings : { ...prev.present.settings, layer3Visible: false },
+          settings: {
+            ...prev.present.settings,
+            backgroundVisible: hasBg ? prev.present.settings.backgroundVisible : false,
+            layer3Visible: hasL3 ? prev.present.settings.layer3Visible : false,
+          },
+        },
+        Date.now(),
+        { forceNewStep: true }
+      );
+    });
+  }, []);
+
+  const handleClearSlot = useCallback((slot: LayerSlot) => {
+    setHistory((prev) => {
+      const nextLayers = prev.present.stackLayers.filter((l) => l.slot !== slot);
+      setSelectedLayerId((cur) =>
+        nextLayers.some((l) => l.id === cur) ? cur : nextLayers[0]?.id ?? null
+      );
+      return pushHistory(
+        prev,
+        {
+          ...prev.present,
+          stackLayers: nextLayers,
+          settings: {
+            ...prev.present.settings,
+            backgroundVisible: slot === 'background' ? false : prev.present.settings.backgroundVisible,
+            layer3Visible: slot === 'layer3' ? false : prev.present.settings.layer3Visible,
+          },
+        },
+        Date.now(),
+        { forceNewStep: true }
+      );
+    });
+  }, []);
+
+  const handleDeleteOverlayLayer = useCallback(() => {
+    setHistory((prev) =>
+      pushHistory(
+        prev,
+        {
+          ...prev.present,
+          settings: {
+            ...prev.present.settings,
+            overlayVisible: false,
+            wordText: viewRef.current === 'word' ? '' : prev.present.settings.wordText,
+          },
+        },
+        Date.now(),
+        { forceNewStep: true }
+      )
+    );
+  }, []);
+
+  const handleWipeAllLayers = useCallback(() => {
+    setSelectedLayerId(null);
+    setHistory((prev) =>
+      pushHistory(
+        prev,
+        {
+          ...prev.present,
+          stackLayers: [],
+          manualStrokes: [],
+          settings: {
+            ...prev.present.settings,
+            overlayVisible: false,
+            backgroundVisible: false,
+            layer3Visible: false,
+            wordText: '',
+          },
+        },
+        Date.now(),
+        { forceNewStep: true }
+      )
+    );
+  }, []);
+
+  const handleAddNewText = useCallback(() => {
+    setView('word');
+    setHistory((prev) => {
+      const existing = prev.present.settings.wordText.trim();
+      return pushHistory(
+        prev,
+        {
+          ...prev.present,
+          settings: {
+            ...prev.present.settings,
+            overlayVisible: true,
+            wordText: existing ? prev.present.settings.wordText : 'NEW TEXT',
+          },
         },
         Date.now(),
         { forceNewStep: true }
@@ -1104,24 +1192,24 @@ export default function App() {
     );
   }, []);
 
-  const primaryBgDrawable = bgSources[0]?.drawable ?? bgImage;
-  const primaryLayer3Drawable = settings.layer3Visible
-    ? layer3Sources[0]?.drawable ?? layer3Image
-    : null;
+  const hasBgLayers = stackLayers.some((l) => l.slot === 'background');
+  const hasL3Layers = stackLayers.some((l) => l.slot === 'layer3');
+  const primaryBgDrawable = hasBgLayers ? bgSources[0]?.drawable ?? bgImage : null;
+  const primaryLayer3Drawable =
+    settings.layer3Visible && hasL3Layers ? layer3Sources[0]?.drawable ?? layer3Image : null;
 
   // Only recompute canvas layer when actual rendering inputs change (NOT on splitRatio or showTransformBox!)
   const renderSettings = settings;
   const computedLayer = useMemo(() => {
-    if (!primaryBgDrawable) return null;
     const effectiveStudio = view === 'studio' || (view === 'animate' && settings.animateSource === 'studio');
-    if (effectiveStudio && !designImage) return null;
+    if (effectiveStudio && settings.overlayVisible && !designImage) return null;
     void fontTick;
     return computeSnipLayer({
       designImage,
       bgImage: primaryBgDrawable,
       layer3Image: primaryLayer3Drawable,
-      bgSources,
-      layer3Sources: settings.layer3Visible ? layer3Sources : [],
+      bgSources: hasBgLayers ? bgSources : [],
+      layer3Sources: settings.layer3Visible && hasL3Layers ? layer3Sources : [],
       view,
       settings: renderSettings,
       manualStrokes,
@@ -1131,6 +1219,8 @@ export default function App() {
     designImage,
     primaryBgDrawable,
     primaryLayer3Drawable,
+    hasBgLayers,
+    hasL3Layers,
     bgSources,
     layer3Sources,
     view,
@@ -1259,6 +1349,10 @@ export default function App() {
             onAddStackLayer={handleAddStackLayer}
             onUpdateStackLayer={handleUpdateStackLayer}
             onDeleteStackLayer={handleDeleteStackLayer}
+            onClearSlot={handleClearSlot}
+            onDeleteOverlayLayer={handleDeleteOverlayLayer}
+            onWipeAllLayers={handleWipeAllLayers}
+            onAddNewText={handleAddNewText}
             onReorderStackLayer={handleReorderStackLayer}
             onStepStackLayer={handleStepStackLayer}
             onMoveStackLayerToSlot={handleMoveStackLayerToSlot}
@@ -1309,12 +1403,15 @@ export default function App() {
         designImage={designImage}
         bgImage={primaryBgDrawable}
         layer3Image={primaryLayer3Drawable}
-        bgSources={bgSources}
-        layer3Sources={settings.layer3Visible ? layer3Sources : []}
+        bgSources={hasBgLayers ? bgSources : []}
+        layer3Sources={settings.layer3Visible && hasL3Layers ? layer3Sources : []}
         designName={view === 'word' ? settings.wordText || 'word' : designMeta.name}
         view={view}
         settings={settings}
         manualStrokes={manualStrokes}
+        animation={animation}
+        hasAnimatedMedia={hasAnimatedMedia}
+        onUpdateLiveMedia={handleUpdateLiveMedia}
       />
     </div>
   );

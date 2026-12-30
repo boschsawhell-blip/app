@@ -240,7 +240,19 @@ function buildFilterString(settings: SnipSettings, includeBlur = true): string {
 /** Palette cache keyed by image source + size so palette extraction doesn't rerun on slider drags */
 const paletteCache = new WeakMap<object, SampledPalette>();
 
-function getOrExtractPalette(src: CanvasImageSource): SampledPalette {
+function getOrExtractPalette(src: CanvasImageSource | null): SampledPalette {
+  if (!src) {
+    return {
+      dark: { r: 20, g: 24, b: 22 },
+      darkHex: '#141816',
+      light: { r: 244, g: 245, b: 243 },
+      lightHex: '#f4f5f3',
+      accent: { r: 22, g: 101, b: 52 },
+      accentHex: '#166534',
+      mid: { r: 120, g: 130, b: 124 },
+      midHex: '#78827c',
+    };
+  }
   const cached = paletteCache.get(src as object);
   if (cached) return cached;
 
@@ -271,7 +283,7 @@ function getOrExtractPalette(src: CanvasImageSource): SampledPalette {
 }
 
 export function renderBackgroundCanvas(
-  bgSource: CanvasImageSource,
+  bgSource: CanvasImageSource | null,
   width: number,
   height: number,
   settings: SnipSettings,
@@ -283,6 +295,9 @@ export function renderBackgroundCanvas(
       filter: buildFilterString(settings, true),
       applyOpacity: true,
     });
+    return canvas;
+  }
+  if (!bgSource) {
     return canvas;
   }
   const ctx = getCtx(canvas, true);
@@ -838,7 +853,7 @@ function applyGradientOverlay(
  */
 export function computeSnipLayer(options: {
   designImage: HTMLImageElement | null;
-  bgImage: CanvasImageSource;
+  bgImage: CanvasImageSource | null;
   layer3Image?: CanvasImageSource | null;
   bgSources?: ResolvedLayerSource[];
   layer3Sources?: ResolvedLayerSource[];
@@ -858,7 +873,7 @@ export function computeSnipLayer(options: {
     manualStrokes,
   } = options;
   const effectiveView: WorkspaceView = view === 'animate' ? settings.animateSource : view;
-  const bgDims = getDrawableDimensions(bgImage);
+  const bgDims = bgImage ? getDrawableDimensions(bgImage) : { width: 738, height: 414 };
   const bgNaturalW = bgDims.width || 738;
   const bgNaturalH = bgDims.height || 414;
   const designNaturalW = designImage ? designImage.naturalWidth || designImage.width : bgNaturalW;
