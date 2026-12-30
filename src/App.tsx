@@ -383,6 +383,62 @@ export default function App() {
     [settings.backgroundVisible, settings.layer3Visible, bgSources, layer3Sources]
   );
 
+  const maxMediaDurationSec = useMemo(() => {
+    let maxMs = 0;
+    for (const l of stackLayers) {
+      if (!l.visible) continue;
+      if (l.slot === 'layer3' && !settings.layer3Visible) continue;
+      if (l.slot === 'background' && !settings.backgroundVisible) continue;
+      const src = mediaSources[`${l.mediaKind}:${l.url}`];
+      if (src?.isAnimated && src.durationMs && src.durationMs > maxMs) {
+        maxMs = src.durationMs;
+      }
+    }
+    return maxMs > 0 ? maxMs / 1000 : 2;
+  }, [stackLayers, mediaSources, settings.backgroundVisible, settings.layer3Visible]);
+
+  // Exact timestamp composite builder for exporting live GIF / WebP / MP4 / MOV / WebM frames
+  const buildLayerAtTime = useCallback(
+    (simMs: number, scaleMult = 1): ComputedSnipLayer => {
+      const sourcesMap = mediaSourcesRef.current;
+      const layers = stackLayersRef.current;
+      const curSettings = settingsRef.current;
+      const curView = viewRef.current;
+
+      const liveBg: ResolvedLayerSource[] = [];
+      for (const l of getVisibleLayersForSlot(layers, 'background')) {
+        const src = sourcesMap[`${l.mediaKind}:${l.url}`];
+        const drawable = src?.getDrawable(simMs) ?? null;
+        if (drawable) liveBg.push({ layer: l, drawable, isAnimated: src?.isAnimated ?? false });
+      }
+
+      const liveL3: ResolvedLayerSource[] = [];
+      if (curSettings.layer3Visible) {
+        for (const l of getVisibleLayersForSlot(layers, 'layer3')) {
+          const src = sourcesMap[`${l.mediaKind}:${l.url}`];
+          const drawable = src?.getDrawable(simMs) ?? null;
+          if (drawable) liveL3.push({ layer: l, drawable, isAnimated: src?.isAnimated ?? false });
+        }
+      }
+
+      const hasBg = layers.some((l) => l.slot === 'background');
+      const hasL3 = layers.some((l) => l.slot === 'layer3');
+
+      return computeSnipLayer({
+        designImage,
+        bgImage: hasBg ? liveBg[0]?.drawable ?? bgImage : null,
+        layer3Image: curSettings.layer3Visible && hasL3 ? liveL3[0]?.drawable ?? layer3Image : null,
+        bgSources: hasBg ? liveBg : [],
+        layer3Sources: curSettings.layer3Visible && hasL3 ? liveL3 : [],
+        view: curView,
+        settings: curSettings,
+        manualStrokes,
+        scaleMultiplier: scaleMult,
+      });
+    },
+    [designImage, bgImage, layer3Image, manualStrokes]
+  );
+
   // Fast RAF updater for live GIF & MP4 frames without recomputing CPU masks
   const handleUpdateLiveMedia = useCallback((layer: ComputedSnipLayer, nowMs: number) => {
     const sourcesMap = mediaSourcesRef.current;
@@ -1411,7 +1467,9 @@ export default function App() {
         manualStrokes={manualStrokes}
         animation={animation}
         hasAnimatedMedia={hasAnimatedMedia}
-        onUpdateLiveMedia={handleUpdateLiveMedia}
+        maxMediaDurationSec={maxMediaDurationSec}
+        buildLayerAtTime={buildLayerAtTime}
+        onChangeLoopMode={(mode) => setAnimation((prev) => ({ ...prev, loopMode: mode }))}
       />
     </div>
   );

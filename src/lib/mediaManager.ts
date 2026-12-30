@@ -6,6 +6,8 @@ export interface MediaFrameSource {
   width: number;
   height: number;
   isAnimated: boolean;
+  /** Total loop duration in milliseconds when known (GIF / video). */
+  durationMs?: number;
   /** Returns the current drawable CanvasImageSource for the given timestamp (ms). */
   getDrawable: (nowMs?: number) => CanvasImageSource | null;
   dispose?: () => void;
@@ -36,7 +38,7 @@ async function tryDecodeAnimatedGif(url: string): Promise<DecodedGif | null> {
 
     const decoder = new DecoderCtor({ data: buffer, type: contentType.includes('gif') ? 'image/gif' : contentType });
     await decoder.tracks.ready;
-    const frameCount = Math.min(90, decoder.tracks.selectedTrack?.frameCount ?? 1);
+    const frameCount = Math.min(180, decoder.tracks.selectedTrack?.frameCount ?? 1);
     if (frameCount <= 1) {
       decoder.close();
       return null;
@@ -95,6 +97,7 @@ export function loadMediaSource(url: string, kind: MediaKind): Promise<MediaFram
           width: w,
           height: h,
           isAnimated: true,
+          durationMs: Number.isFinite(video.duration) && video.duration > 0 ? video.duration * 1000 : undefined,
           getDrawable: () => (video.readyState >= 2 ? video : null),
           dispose: () => {
             video.pause();
@@ -133,6 +136,7 @@ export function loadMediaSource(url: string, kind: MediaKind): Promise<MediaFram
             width: decoded.width || baseW,
             height: decoded.height || baseH,
             isAnimated: true,
+            durationMs: decoded.totalMs,
             getDrawable: (nowMs = performance.now()) => {
               const t = ((nowMs % decoded.totalMs) + decoded.totalMs) % decoded.totalMs;
               let acc = 0;

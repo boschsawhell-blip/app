@@ -1940,29 +1940,65 @@ export function updateLiveMediaFrames(
     return;
   }
 
+  const hasInsideL3 = Boolean(layer.layer3Canvas && settings.layer3Target === 'inside');
   if (
     view !== 'manual' &&
-    settings.backgroundVisible &&
+    (settings.backgroundVisible || hasInsideL3) &&
     layer.cutoutMaskCanvas &&
     settings.finish === 'pure' &&
-    !(effectiveView === 'word' && settings.wordFillMode === 'solid') &&
-    !(effectiveView === 'word' && (settings.wordOutlineEnabled || settings.wordShadowEnabled))
+    !(effectiveView === 'word' && settings.wordFillMode === 'solid')
   ) {
-    const insideSrc =
-      layer.layer3Canvas && settings.layer3Target === 'inside' ? layer.layer3Canvas : layer.bgCanvas;
+    const insideSrc = hasInsideL3 && layer.layer3Canvas ? layer.layer3Canvas : layer.bgCanvas;
+    const fgCanvas = createCanvas(width, height);
+    const fgCtx = getCtx(fgCanvas);
+    fgCtx.drawImage(insideSrc, 0, 0);
+    if (effectiveView === 'word' && settings.wordFillMode === 'tint') {
+      fgCtx.save();
+      fgCtx.globalAlpha = settings.wordTintStrength;
+      fgCtx.fillStyle = settings.wordColor;
+      fgCtx.fillRect(0, 0, width, height);
+      fgCtx.restore();
+    }
+    fgCtx.globalCompositeOperation = 'destination-in';
+    fgCtx.drawImage(layer.cutoutMaskCanvas, 0, 0);
+    fgCtx.globalCompositeOperation = 'source-over';
+    applyGradientOverlay(fgCtx, width, height, settings);
+
+    if (effectiveView === 'word' && settings.transform.opacity < 0.995) {
+      const tmp = createCanvas(width, height);
+      const tCtx = getCtx(tmp);
+      tCtx.globalAlpha = settings.transform.opacity;
+      tCtx.drawImage(fgCanvas, 0, 0);
+      fgCtx.clearRect(0, 0, width, height);
+      fgCtx.drawImage(tmp, 0, 0);
+    }
+
     const cCtx = getCtx(layer.cutoutCanvas);
     cCtx.clearRect(0, 0, width, height);
-    cCtx.drawImage(insideSrc, 0, 0);
-    if (effectiveView === 'word' && settings.wordFillMode === 'tint') {
-      cCtx.save();
-      cCtx.globalAlpha = settings.wordTintStrength;
-      cCtx.fillStyle = settings.wordColor;
-      cCtx.fillRect(0, 0, width, height);
-      cCtx.restore();
+
+    if (effectiveView === 'word' && (settings.wordOutlineEnabled || settings.wordShadowEnabled)) {
+      if (settings.wordShadowEnabled) {
+        cCtx.save();
+        cCtx.shadowColor = hexToRgba(settings.wordShadowColor, settings.wordShadowOpacity);
+        cCtx.shadowBlur = Math.max(0, settings.wordShadowBlur);
+        cCtx.shadowOffsetX = settings.wordShadowOffsetX;
+        cCtx.shadowOffsetY = settings.wordShadowOffsetY;
+        cCtx.drawImage(fgCanvas, 0, 0);
+        cCtx.restore();
+      }
+      if (settings.wordOutlineEnabled && settings.wordOutlineWidth > 0) {
+        const outlineCanvas = buildFastOutlineCanvas(
+          fgCanvas,
+          width,
+          height,
+          settings.wordOutlineWidth,
+          settings.wordOutlineColor,
+          settings.wordOutlineStyle
+        );
+        cCtx.drawImage(outlineCanvas, 0, 0);
+      }
     }
-    cCtx.globalCompositeOperation = 'destination-in';
-    cCtx.drawImage(layer.cutoutMaskCanvas, 0, 0);
-    cCtx.globalCompositeOperation = 'source-over';
-    applyGradientOverlay(cCtx, width, height, settings);
+
+    cCtx.drawImage(fgCanvas, 0, 0);
   }
 }

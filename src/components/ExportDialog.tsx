@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Download, FileCode2, Film, Image as ImageIcon, Loader2, X } from 'lucide-react';
-import type { AnimationConfig } from '../lib/animationEngine';
+import {
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  Film,
+  Image as ImageIcon,
+  Loader2,
+  Repeat,
+  X,
+} from 'lucide-react';
+import type { AnimationConfig, MotionLoopMode } from '../lib/animationEngine';
 import {
   buildExportSvg,
   computeSnipLayer,
@@ -11,6 +21,7 @@ import {
 import {
   EXPORT_FORMATS,
   exportAnimatedGif,
+  exportAnimatedWebp,
   exportRasterBlob,
   exportVideoClip,
   resolveVideoMimeType,
@@ -32,11 +43,19 @@ interface ExportDialogProps {
   manualStrokes: ManualStroke[];
   animation?: AnimationConfig;
   hasAnimatedMedia?: boolean;
-  onUpdateLiveMedia?: (layer: ComputedSnipLayer, nowMs: number) => void;
+  maxMediaDurationSec?: number;
+  buildLayerAtTime?: (simMs: number, scaleMult: number) => ComputedSnipLayer;
+  onChangeLoopMode?: (mode: MotionLoopMode) => void;
 }
 
 const IMAGE_FORMATS = EXPORT_FORMATS.filter((f) => f.category === 'image');
 const VIDEO_FORMATS = EXPORT_FORMATS.filter((f) => f.category === 'video');
+
+const LOOP_OPTIONS: Array<{ id: MotionLoopMode; label: string }> = [
+  { id: 'loop', label: 'Loop' },
+  { id: 'ping-pong', label: 'Ping-pong' },
+  { id: 'once', label: 'Once' },
+];
 
 export function ExportDialog({
   open,
@@ -52,12 +71,18 @@ export function ExportDialog({
   manualStrokes,
   animation,
   hasAnimatedMedia = false,
-  onUpdateLiveMedia,
+  maxMediaDurationSec = 2,
+  buildLayerAtTime,
+  onChangeLoopMode,
 }: ExportDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const isAnimatedCanvas = hasAnimatedMedia || view === 'animate';
+
   const [format, setFormat] = useState<ExportFormat>('png');
+  const [webpAnimated, setWebpAnimated] = useState(false);
+  const [loopMode, setLoopMode] = useState<MotionLoopMode>(animation?.loopMode ?? 'loop');
   const [scale, setScale] = useState<1 | 2 | 3>(2);
   const [includeBackdrop, setIncludeBackdrop] = useState(false);
   const [quality, setQuality] = useState(0.92);
@@ -71,6 +96,8 @@ export function ExportDialog({
   const [copied, setCopied] = useState(false);
 
   const activeSpec = EXPORT_FORMATS.find((f) => f.id === format) ?? EXPORT_FORMATS[0];
+  const isAnimatedExport =
+    activeSpec.category === 'video' || (format === 'webp' && webpAnimated);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -81,14 +108,20 @@ export function ExportDialog({
       setErrorMsg(null);
       setCopied(false);
       setProgress(0);
-      if (animation && (view === 'animate' || hasAnimatedMedia)) {
-        setDurationSec(Math.max(1, Math.min(8, Math.round(animation.duration || 2))));
-      }
+      setWebpAnimated(isAnimatedCanvas);
+      setLoopMode(animation?.loopMode ?? 'loop');
+      const suggested =
+        view === 'animate' && animation?.duration
+          ? animation.duration
+          : hasAnimatedMedia
+            ? maxMediaDurationSec
+            : 2;
+      setDurationSec(Math.max(0.5, Math.min(10, Number(suggested.toFixed(1)))));
     } else if (!open && dialog.open) {
       abortRef.current?.abort();
       dialog.close();
     }
-  }, [open, animation, view, hasAnimatedMedia]);
+  }, [open, animation, view, hasAnimatedMedia, isAnimatedCanvas, maxMediaDurationSec]);
 
   useEffect(() => {
     return () => {
@@ -102,8 +135,11 @@ export function ExportDialog({
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '') || 'forme';
 
-  const buildFreshLayer = (mult: number) =>
-    computeSnipLayer({
+  const sampleLayerAt = (simMs: number, mult: number): ComputedSnipLayer => {
+    if (buildLayerAtTime) {
+      return buildLayerAtTime(simMs, mult);
+    }
+    return computeSnipLayer({
       designImage,
       bgImage,
       layer3Image,
@@ -114,6 +150,12 @@ export function ExportDialog({
       manualStrokes,
       scaleMultiplier: mult,
     });
+  };
+
+  const handleLoopModeChange = (next: MotionLoopMode) => {
+    setLoopMode(next);
+    onChangeLoopMode?.(next);
+  };
 
   const handleClose = () => {
     if (isExporting) {
@@ -129,7 +171,7 @@ export function ExportDialog({
     setCopied(false);
 
     if (format === 'svg') {
-      const layer = buildFreshLayer(1);
+      const layer = sampleLayerAt(performance.now(), 1);
       const svg = buildExportSvg(layer, view, settings, manualStrokes);
       const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
       triggerDownload(blob, `${slug}-forme.svg`);
@@ -137,10 +179,11 @@ export function ExportDialog({
       return;
     }
 
-    if (format === 'png' || format === 'webp' || format === 'jpg') {
+    // Still image export (PNG, JPG, or static WebP) — captures exact live canvas frame
+    if (!isAnimatedExport && (format === 'png' || format === 'webp' || format === 'jpg')) {
       setIsExporting(true);
       try {
-        const layer = buildFreshLayer(scale);
+        const layer = sampleLayerAt(performance.now(), scale);
         const blob = await exportRasterBlob(
           layer,
           view,
@@ -160,55 +203,77 @@ export function ExportDialog({
       return;
     }
 
-    // Animated GIF / Video (MP4, MOV, WebM)
+    // Animated / Video export (GIF, animated WebP, MP4, MOV, WebM)
     const controller = new AbortController();
     abortRef.current = controller;
     setIsExporting(true);
     setProgress(0);
 
     try {
-      const exportScale = format === 'gif' ? 1 : Math.min(scale, 2);
-      const layer = buildFreshLayer(exportScale);
+      const exportScale = format === 'gif' || format === 'webp' ? 1 : Math.min(scale, 2);
+      const baseLayer = sampleLayerAt(0, exportScale);
+      const liveSampler = (simMs: number) => sampleLayerAt(simMs, exportScale);
+      const modeLabel =
+        loopMode === 'ping-pong' ? 'ping-pong' : loopMode === 'once' ? 'play once' : 'loop';
 
       if (format === 'gif') {
         const blob = await exportAnimatedGif({
-          layer,
+          baseLayer,
+          buildLayerAtTime: liveSampler,
           view,
           settings,
-          manualStrokes,
           animation: view === 'animate' ? animation : undefined,
+          loopMode,
           includeBackdrop,
           durationSec,
           fps,
-          onUpdateLiveMedia,
           onProgress: (r) => setProgress(r),
           signal: controller.signal,
         });
-        triggerDownload(blob, `${slug}-forme-${durationSec}s.gif`);
-        setStatusMessage(`Downloaded animated GIF (${durationSec}s @ ${fps} fps).`);
-      } else {
-        const { blob, mimeChoice } = await exportVideoClip({
-          layer,
+        triggerDownload(blob, `${slug}-forme-${loopMode}.gif`);
+        setStatusMessage(`Downloaded animated GIF (${modeLabel}, ${durationSec}s @ ${fps} fps).`);
+      } else if (format === 'webp') {
+        const blob = await exportAnimatedWebp({
+          baseLayer,
+          buildLayerAtTime: liveSampler,
           view,
           settings,
-          manualStrokes,
           animation: view === 'animate' ? animation : undefined,
+          loopMode,
+          includeBackdrop,
+          quality,
+          durationSec,
+          fps,
+          onProgress: (r) => setProgress(r),
+          signal: controller.signal,
+        });
+        triggerDownload(blob, `${slug}-forme-${loopMode}.webp`);
+        setStatusMessage(`Downloaded animated WebP (${modeLabel}, ${durationSec}s @ ${fps} fps).`);
+      } else if (format === 'mp4' || format === 'mov' || format === 'webm') {
+        const { blob, mimeChoice } = await exportVideoClip({
+          baseLayer,
+          buildLayerAtTime: liveSampler,
+          view,
+          settings,
+          animation: view === 'animate' ? animation : undefined,
+          loopMode,
           format,
           includeBackdrop: true,
           durationSec,
           fps,
-          onUpdateLiveMedia,
           onProgress: (r) => setProgress(r),
           signal: controller.signal,
         });
         const ext = mimeChoice.extension;
-        triggerDownload(blob, `${slug}-forme-${durationSec}s.${ext}`);
+        triggerDownload(blob, `${slug}-forme-${loopMode}.${ext}`);
         if (mimeChoice.usedFallback) {
           setStatusMessage(
-            `Downloaded as .${ext} (this browser lacks native ${activeSpec.label} muxing).`
+            `Downloaded as .${ext} (${modeLabel}; browser lacks native ${activeSpec.label} muxing).`
           );
         } else {
-          setStatusMessage(`Downloaded ${activeSpec.label} video (${durationSec}s @ ${fps} fps).`);
+          setStatusMessage(
+            `Downloaded ${activeSpec.label} video (${modeLabel}, ${durationSec}s @ ${fps} fps).`
+          );
         }
       }
     } catch (err) {
@@ -225,7 +290,7 @@ export function ExportDialog({
 
   const handleCopyPng = async () => {
     setErrorMsg(null);
-    const layer = buildFreshLayer(scale);
+    const layer = sampleLayerAt(performance.now(), scale);
     try {
       const blob = await exportRasterBlob(
         layer,
@@ -258,15 +323,22 @@ export function ExportDialog({
       ref={dialogRef}
       onClose={handleClose}
       aria-labelledby="export-dialog-title"
-      className="m-auto w-[min(94vw,490px)] rounded-xl border border-[#dce0da] bg-white p-0 text-[#141816] shadow-2xl backdrop:bg-black/45"
+      className="m-auto w-[min(94vw,500px)] rounded-xl border border-[#dce0da] bg-white p-0 text-[#141816] shadow-2xl backdrop:bg-black/45"
     >
       <div className="flex items-center justify-between border-b border-[#eceee9] px-6 py-4">
-        <h2
-          id="export-dialog-title"
-          className="font-display text-lg font-bold tracking-tight"
-        >
-          Export design
-        </h2>
+        <div className="flex items-center gap-2.5">
+          <h2
+            id="export-dialog-title"
+            className="font-display text-lg font-bold tracking-tight"
+          >
+            Export design
+          </h2>
+          {isAnimatedCanvas && (
+            <span className="rounded bg-[#166534]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#166534]">
+              Live motion
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={handleClose}
@@ -277,7 +349,7 @@ export function ExportDialog({
         </button>
       </div>
 
-      <div className="space-y-5 p-6">
+      <div className="space-y-4 p-6">
         {/* Format Picker */}
         <div className="space-y-3">
           <div className="space-y-1.5">
@@ -344,9 +416,127 @@ export function ExportDialog({
           </p>
         </div>
 
-        {/* Scale (not applicable to SVG or GIF cap) */}
-        {format !== 'svg' && format !== 'gif' && (
-          <div className="space-y-2">
+        {/* WebP Still vs Animated switcher */}
+        {format === 'webp' && (
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#eff1ed] p-1">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => setWebpAnimated(false)}
+              className={`h-8 rounded-md text-xs font-semibold transition-colors ${
+                !webpAnimated ? 'bg-white text-[#141816] shadow-xs' : 'text-[#5b645f]'
+              }`}
+            >
+              Still WebP
+            </button>
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => setWebpAnimated(true)}
+              className={`h-8 rounded-md text-xs font-semibold transition-colors ${
+                webpAnimated ? 'bg-white text-[#141816] shadow-xs' : 'text-[#5b645f]'
+              }`}
+            >
+              Animated WebP
+            </button>
+          </div>
+        )}
+
+        {/* Playback Mode (Loop / Ping-pong / Once) for ALL animated formats */}
+        {isAnimatedExport && (
+          <div className="space-y-2 rounded-lg border border-[#e6eae4] bg-[#f8faf8] p-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#2c332f]">
+                <Repeat className="h-3.5 w-3.5 text-[#166534]" aria-hidden="true" />
+                <span>Animation mode</span>
+              </div>
+              <span className="text-[10px] text-[#646d67]">
+                {format === 'gif' || format === 'webp'
+                  ? loopMode === 'once'
+                    ? 'Plays once & stops'
+                    : loopMode === 'ping-pong'
+                      ? 'Forwards then reverse'
+                      : 'Loops forever'
+                  : loopMode === 'ping-pong'
+                    ? 'Forwards then reverse'
+                    : 'Forward pass'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 rounded-md bg-[#e9ede8] p-0.5">
+              {LOOP_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isExporting}
+                  onClick={() => handleLoopModeChange(opt.id)}
+                  className={`h-7 rounded text-[11px] font-semibold transition-colors ${
+                    loopMode === opt.id
+                      ? 'bg-white text-[#141816] shadow-2xs'
+                      : 'text-[#5b645f] hover:text-[#141816]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1">
+                <span className="block text-[10px] font-medium text-[#5e6761]">
+                  Duration ({durationSec}s)
+                </span>
+                <div className="grid grid-cols-4 gap-1">
+                  {[
+                    ...(hasAnimatedMedia && maxMediaDurationSec > 0
+                      ? [{ label: 'Auto', val: Number(Math.max(0.5, Math.min(10, maxMediaDurationSec)).toFixed(1)) }]
+                      : [{ label: '1s', val: 1 }]),
+                    { label: '2s', val: 2 },
+                    { label: '3s', val: 3 },
+                    { label: '5s', val: 5 },
+                  ].map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      disabled={isExporting}
+                      onClick={() => setDurationSec(item.val)}
+                      className={`h-7 rounded border font-mono text-[10px] font-semibold ${
+                        Math.abs(durationSec - item.val) < 0.05
+                          ? 'border-[#166534] bg-[#166534] text-white'
+                          : 'border-[#dce0da] bg-white text-[#4b544e]'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <span className="block text-[10px] font-medium text-[#5e6761]">Frame rate</span>
+                <div className="grid grid-cols-4 gap-1">
+                  {[12, 15, 24, 30].map((rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      disabled={isExporting}
+                      onClick={() => setFps(rate)}
+                      className={`h-7 rounded border font-mono text-[10px] font-semibold ${
+                        fps === rate
+                          ? 'border-[#166534] bg-[#166534] text-white'
+                          : 'border-[#dce0da] bg-white text-[#4b544e]'
+                      }`}
+                    >
+                      {rate}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Scale */}
+        {format !== 'svg' && format !== 'gif' && !(format === 'webp' && webpAnimated) && (
+          <div className="space-y-1.5">
             <span className="block text-xs font-medium text-[#2c332f]">
               Export resolution scale
             </span>
@@ -359,7 +549,7 @@ export function ExportDialog({
                     type="button"
                     disabled={disabled || isExporting}
                     onClick={() => setScale(s)}
-                    className={`h-9 rounded-md font-mono text-xs font-semibold tabular-nums transition-colors ${
+                    className={`h-8 rounded-md font-mono text-xs font-semibold tabular-nums transition-colors ${
                       scale === s
                         ? 'bg-white text-[#141816] shadow-xs'
                         : disabled
@@ -377,7 +567,7 @@ export function ExportDialog({
 
         {/* Compression quality for WebP / JPG */}
         {activeSpec.supportsQuality && (
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <div className="flex items-center justify-between text-xs font-medium text-[#2c332f]">
               <span>Quality</span>
               <span className="font-mono text-[#166534]">{Math.round(quality * 100)}%</span>
@@ -392,52 +582,6 @@ export function ExportDialog({
               onChange={(e) => setQuality(Number(e.target.value))}
               className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-[#e4e8e2] accent-[#166534]"
             />
-          </div>
-        )}
-
-        {/* Duration & FPS for GIF / MP4 / MOV / WebM */}
-        {activeSpec.category === 'video' && (
-          <div className="grid grid-cols-2 gap-3 rounded-lg border border-[#e6eae4] bg-[#f8faf8] p-3">
-            <div className="space-y-1.5">
-              <span className="block text-[11px] font-medium text-[#2c332f]">Duration</span>
-              <div className="grid grid-cols-4 gap-1">
-                {[1, 2, 3, 5].map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    disabled={isExporting}
-                    onClick={() => setDurationSec(sec)}
-                    className={`h-7 rounded border font-mono text-[10px] font-semibold ${
-                      durationSec === sec
-                        ? 'border-[#166534] bg-[#166534] text-white'
-                        : 'border-[#dce0da] bg-white text-[#4b544e]'
-                    }`}
-                  >
-                    {sec}s
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <span className="block text-[11px] font-medium text-[#2c332f]">Frame rate</span>
-              <div className="grid grid-cols-4 gap-1">
-                {[12, 15, 24, 30].map((rate) => (
-                  <button
-                    key={rate}
-                    type="button"
-                    disabled={isExporting}
-                    onClick={() => setFps(rate)}
-                    className={`h-7 rounded border font-mono text-[10px] font-semibold ${
-                      fps === rate
-                        ? 'border-[#166534] bg-[#166534] text-white'
-                        : 'border-[#dce0da] bg-white text-[#4b544e]'
-                    }`}
-                  >
-                    {rate}
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
         )}
 
@@ -456,10 +600,12 @@ export function ExportDialog({
         )}
 
         {/* Live encoding progress bar */}
-        {isExporting && activeSpec.category === 'video' && (
+        {isExporting && isAnimatedExport && (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-medium text-[#166534]">
-              <span>Encoding {activeSpec.label}…</span>
+              <span>
+                Encoding {format === 'webp' ? 'animated WebP' : activeSpec.label}…
+              </span>
               <span className="font-mono tabular-nums">{Math.round(progress * 100)}%</span>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-[#e4e8e2]">
@@ -490,10 +636,12 @@ export function ExportDialog({
               <span>
                 {isExporting
                   ? `Exporting ${activeSpec.label}…`
-                  : `Download ${activeSpec.label}`}
+                  : format === 'webp' && webpAnimated
+                    ? 'Download Animated WebP'
+                    : `Download ${activeSpec.label}`}
               </span>
             </button>
-            {isExporting && activeSpec.category === 'video' && (
+            {isExporting && isAnimatedExport && (
               <button
                 type="button"
                 onClick={() => abortRef.current?.abort()}
@@ -509,7 +657,7 @@ export function ExportDialog({
               type="button"
               disabled={isExporting}
               onClick={() => {
-                const layer = buildFreshLayer(1);
+                const layer = sampleLayerAt(performance.now(), 1);
                 const svg = buildExportSvg(layer, view, settings, manualStrokes);
                 const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
                 triggerDownload(blob, `${slug}-forme.svg`);
