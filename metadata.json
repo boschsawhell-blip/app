@@ -1,0 +1,6 @@
+{
+  "name": "SnipCraft",
+  "description": "Recreate any image's exact 1:1 proportions as a freeform snip cutout filled with any background texture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
